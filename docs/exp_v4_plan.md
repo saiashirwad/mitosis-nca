@@ -1,5 +1,22 @@
 # Experiment v4 — diagnosis and fine-tune session (worktree: exp/mitosis-v4-finetune)
 
+## Results (2026-12-09 overnight) — shipped: runs/v4_ptsG -> web/public/weights.bin
+
+Mean weighted Chamfer, 8 shapes (4 held-out + 4 unseen procedural), step 90:
+
+| pipeline | v3 | v4_chemoB | v4_ptsG (shipped) |
+|---|---|---|---|
+| encoder DNA + 60-gen ES (old browser) | 0.047 | 0.037 | 0.037 |
+| per-mesh genome fit, 600 Adam steps (new browser) | — | 0.0265 | **0.0256** |
+| point-field oracle | — | 0.025 | 0.022 |
+
+What was wrong: every shape grew the same ellipsoid blob. The DNAField decodes to a fat field (IoU ~0.5,
+bigger/Fourier fields don't help) and the NCA mostly ignored it. Fixes: (1) fixed chemotaxis prior — cells
+drift up the field gradient; (2) browser fine-tunes the DNAField *weights* + DNA per mesh on the GPU
+(web/src/lib/genome.ts) instead of ES on DNA only; (3) repel_r 0.14 -> 0.11; (4) light fine-tune with the
+point-field oracle + OT. 1500 genome steps is worse than 600 (0.028). Visuals: docs/media/v4/.
+
+
 Status: PROPOSAL, not yet run. Base checkpoint: `runs/mitosis_3d_v3/model.pt` (75,288 params,
 the weights currently exported to `web/public/weights.bin`).
 
