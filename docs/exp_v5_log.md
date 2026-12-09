@@ -478,3 +478,88 @@ the oracle (perfect dense field) only reaches 1.40 (w.05) / 1.19 (w.08), so the 
 - Best honest combo: pointcloud w.05 + fill_attract: 1.227 vs fitted + fill 1.309 (3 seeds each; fitted+fill is C6's recommendation). Regrow chamfer 0.0457 vs 0.0499.
 - Width 0.08: only a twoblobs effect, do not tune width on this bench. Centroid seeding: no effect (+/-0.01).
 - The oracle gap (1.40 vs 1.47 for w.05) shows the field is not the main bottleneck; remaining error is cell transport (stranding), which needs NCA dynamics/training changes.
+
+## C2. Cell death (apoptosis) — negative result
+
+**What changed.** `MitosisNCA(death_p, death_k, death_logit)` (default off; stored in the checkpoint config,
+read by bench.load_models and train_3d flags `--death-p --death-k --death-logit`). In `step`: a cell dies
+(alive, mass, pos, h -> 0) when the field occupancy at its own coordinate (`dna_stencil[...,0]`) stays below
+`death_p` for `death_k` consecutive steps (per-cell counter in a non-persistent module buffer `_low`, reset by
+init_embryo; counter is reset when a cell dies or is not alive). Never kills an embryo below 8 cells. Freed slots
+are reusable by births in the same step (free slots are taken from the post-death alive). Optional learned death
+head (`death_head`, Linear(hidden,1), zero weight, bias -2, absent from old checkpoints, so init-from loads
+with strict=False and asserts that only death_head.* is missing): dies if sigmoid > 0.5; gradient is
+straight-through on `mass` (value 1-dies, grad -d death_prob), alive stays a hard mask.
+Count loss: left unchanged (target = 256 = slot cap). A dying cell lowers mass, so the loss only pushes
+births (in-field parents) to refill; it does not push against the death rule itself. I did not change the
+target to "cells that fit the field" (no cheap estimate; all configs saturate the 256 cap anyway).
+Also added `--select-best/--no-select-best` to train_3d (see finding 1).
+
+**Runs (Colab T4/L4, 800 steps, same flags as v4_ptsG + `--death-p 0.25 --death-k 6`, batch 12, seed 42, n=1 per config):**
+```
+python scripts/train_3d.py --init-from runs/v4_ptsG/model.pt --steps 800 --batch-size 12 --t-grow 45 --t-regrow 24 --lr 1e-4 \
+ --fire-rate 1.0 --max-births-train 12 --dna-noise 0.08 --enc-lr-factor 0 --deep-supervision --saturation-weight 0.05 \
+ --rotate-augment --surface-frac 0.25 --val-every 100 --sigma-near 0.22 --sigma-far 0.52 --repel-r 0.11 --chemotaxis 0.15 \
+ --point-field --ot-weight 1.0 --val-steps 90 --bench-seeds 0 --run-name v5_C2 --death-p 0.25 --death-k 6 [--death-logit] [--no-select-best]
+```
+Bench locally on MPS: `scripts/bench.py --ckpt runs/<run>/model.pt --seeds 3` (runs/bench/v5_C2_infer.json,
+v5_C2_last.json, v5_C2b_last.json).
+- v5_C2 / v5_C2b (select-best, the default): validation never beat the initial weights (0.0217 / 0.0218), so
+  the saved model.pt is **bit-identical to v4_ptsG** (verified tensor-by-tensor; C2b only adds the untrained
+  death head). Its bench therefore measures "v4_ptsG + death rule at inference only": **v5_C2_infer**.
+- v5_C2_last (hard rule) and v5_C2b_last (hard rule + learned logit): same runs repeated with `--no-select-best`
+  (final step-800 weights).
+Caveat for all comparisons: v5_C1ctrl (plain fine-tune, final weights?) is from another agent; it also shows val
+worsening during fine-tuning (0.0263 at step 200 vs 0.0239 best), same pattern.
+
+| run | chamfer/floor all (mean ± std over 3 fit seeds) | outside | regrow/floor | readme4 | ood |
+|:--|:-:|:-:|:-:|:-:|:-:|
+| v4_ptsG | 1.528 ± 0.019 | 0.276 | 1.535 | 1.33 | 1.66 |
+| v5_C1ctrl (plain fine-tune) | 1.543 ± 0.003 | 0.284 | 1.384 | 1.34 | 1.68 |
+| v5_C2_infer (v4 weights + death rule) | 1.527 ± 0.018 | 0.275 | 1.533 | 1.32 | 1.66 |
+| v5_C2_last (trained, hard death) | 1.591 ± 0.007 | 0.282 | 1.586 | 1.37 | 1.74 |
+| v5_C2b_last (trained, hard + learned logit) | 1.676 ± 0.008 | 0.277 | 1.665 | 1.48 | 1.81 |
+
+per-shape chamfer/floor (outside fraction)
+| shape | v4_ptsG | v5_C1ctrl | v5_C2_infer | v5_C2_last | v5_C2b_last |
+|:--|:-:|:-:|:-:|:-:|:-:|
+| bunny | 1.63 (0.80) | 1.65 (0.80) | 1.63 (0.80) | 1.66 (0.80) | 1.82 (0.83) |
+| teapot | 1.50 (0.82) | 1.51 (0.81) | 1.50 (0.82) | 1.55 (0.85) | 1.65 (0.79) |
+| starfish3d | 1.01 (0.04) | 1.04 (0.06) | 1.01 (0.04) | 1.08 (0.05) | 1.15 (0.04) |
+| torus | 1.16 (0.02) | 1.16 (0.00) | 1.16 (0.02) | 1.21 (0.01) | 1.29 (0.01) |
+| helix | 1.09 (0.11) | 1.14 (0.14) | 1.10 (0.12) | 1.14 (0.13) | 1.32 (0.10) |
+| trefoil | 1.14 (0.17) | 1.20 (0.20) | 1.14 (0.17) | 1.23 (0.20) | 1.37 (0.21) |
+| mug | 1.04 (0.04) | 1.04 (0.04) | 1.03 (0.03) | 1.06 (0.03) | 1.12 (0.04) |
+| letterE | 1.39 (0.41) | 1.37 (0.40) | 1.39 (0.41) | 1.47 (0.44) | 1.50 (0.43) |
+| twoblobs | 4.20 (0.22) | 4.23 (0.26) | 4.20 (0.22) | 4.30 (0.16) | 4.27 (0.13) |
+| plate_hole | 1.10 (0.13) | 1.10 (0.13) | 1.10 (0.13) | 1.20 (0.15) | 1.28 (0.18) |
+
+Seed std only reflects the fit; one training run per config, so training variance is unquantified.
+Sanity (pointfield, 90 steps, v4 weights, death_p 0.2/0.4): letterE 6/21 deaths, torus 15/61, chamfer unchanged.
+
+**Verdict: no gain; drop cell death as specified.**
+1. Death rule alone (inference, no training) is a no-op: 1.527 vs 1.528, outside 0.275 vs 0.276 (noise). The
+   off-shape cells are not sitting in low-occupancy field regions (fitted field is blurry, p stays above 0.25),
+   so a occupancy-threshold rule almost never fires on them. Only a threshold near the field's 0.5 contour
+   would, and that would also kill thin-limb cells.
+2. Training with death is worse, not better: +0.063 (hard) and +0.148 (with learned logit) in chamfer/floor,
+   far outside the 0.02 noise; outside fraction does not drop (0.282 / 0.277; letterE gets worse 0.44/0.43).
+   twoblobs outside drops 0.22 -> 0.16/0.13 but its chamfer does not improve (4.30/4.27), i.e. cells just die
+   in the gap. Part of the loss is generic fine-tune drift (C1ctrl +0.015 and the val curve rising for plain
+   fine-tunes too), but C2 is clearly worse than the control (1.59 / 1.68 vs 1.54).
+3. Process finding: with `--val-every` selection that includes the initial weights, a fine-tune that never
+   beats the starting val returns the starting weights unchanged. Any "fine-tuned" checkpoint that scores
+   exactly like v4_ptsG may be just that; check with a tensor diff, or use `--no-select-best`.
+4. The outside-fraction headroom (letterE, helix, trefoil) seems to be the NCA's morphology (thin/curvy
+   growth, bud distance), not missing apoptosis.
+
+**Web (browser) mirror, only needed if death were ever shipped (not implemented):**
+- web/src/lib/sim.ts: params struct near line 23-26 (add deathP, deathK); a per-cell counter buffer (extra f32
+  per slot next to posIn/posOut alive in .w, or a new storage array); in the cell shader after the DNAField stencil
+  probe (the p at own coord, near the chemotaxis block ~line 292) update counter and clear alive (.w=0, zero
+  pos/h/mass) before the birth pass; the birth pass (~lines 338-375) already picks free slots by alive<0.5, so
+  freed slots are reused; aliveCount (lines 634, 764, 803, 990, 1058) must subtract deaths (readback).
+- Param plumbing: web/src/lib/sim.ts ~828-831 (manifest -> params) and web/src/lib/dna.ts line 13-14 manifest
+  type (death_p, death_k), scripts/export_web.py lines 57-58 (write death_p/death_k from checkpoint meta).
+- Learned head variant would additionally need death_head weights appended to the weights.bin layout and the
+  export (scripts/export_web.py) plus the last-layer read in the cell shader.
