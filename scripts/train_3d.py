@@ -104,7 +104,12 @@ class Train3DConfig:
     """Cells read occupancy from the target points directly (PointCloudField) instead of DNAField+ES."""
     ot_weight: float = 0.0
     """Weight of the Sinkhorn optimal-transport loss added to Chamfer (penalises blobs)."""
-    """Cells drift up the DNAField occupancy gradient by this much per step (stored in checkpoint)."""
+    length_scale: float | None = None
+    """Physics length scale; None -> (256 / max_cells)^(1/3) (1.0 at 256). Stored in the checkpoint."""
+    n_input: int = 256
+    """Points the encoder / point field / DNA loss see (the browser input); targets have max_cells."""
+    grad_checkpoint: bool = False
+    """Recompute each NCA tick in backward (needed for 1024 cells; ~+30% time, far less memory)."""
     val_steps: int = 90
     """Rollout length for validation (browser runs indefinitely; 90 checks the shape holds)."""
     n_val: int = 12
@@ -208,23 +213,25 @@ def random_rotations(bsz: int, device) -> torch.Tensor:
 
 
 @torch.no_grad()
-def eval_val_zero_shot(encoder, dna_field, nca, val_targets: torch.Tensor, steps: int = 90, point_field: bool = False) -> float:
+def eval_val_zero_shot(encoder, dna_field, nca, val_targets: torch.Tensor, steps: int = 90,
+                       point_field: bool = False, n_input: int = 256, births: int = 12) -> float:
     """Mean weighted Chamfer of the browser pipeline.
 
     point_field: encoder DNA + PointCloudField. Otherwise: encoder DNA -> 60-gen ES on DNAField.
     """
     encoder.eval(); dna_field.eval(); nca.eval()
     tgt = val_targets
+    inp = tgt[:, :n_input]  # val shapes are iid-ish samples: the first n_input points are the input
     with bench.preserve_rng():  # fixed val randomness must not reset the training RNG stream
         torch.manual_seed(0)
         if point_field:
-            dna, fld = encoder(tgt), PointCloudField(tgt)
+            dna, fld = encoder(inp), PointCloudField(inp)
         else:
-            dna = torch.cat([es_refine_dna_3d(dna_field, encoder(tgt[i : i + 1]), tgt[i : i + 1], pop=64, gens=60)[0]
+            dna = torch.cat([es_refine_dna_3d(dna_field, encoder(inp[i : i + 1]), inp[i : i + 1], pop=64, gens=60)[0]
                              for i in range(tgt.shape[0])])
             fld = dna_field
         pos, h, alive, mass = nca.init_embryo(tgt.shape[0], tgt.shape[1], tgt.device)
-        pos, h, alive, mass, _ = nca.rollout(pos, h, alive, mass, dna, fld, steps=steps, max_births=12, fire_rate=1.0)
+        pos, h, alive, mass, _ = nca.rollout(pos, h, alive, mass, dna, fld, steps=steps, max_births=births, fire_rate=1.0)
         ch, _ = weighted_chamfer_loss(pos, alive, mass, tgt)
     encoder.train(); dna_field.train(); nca.train()
     return float(ch.item())
@@ -265,6 +272,12 @@ def main() -> None:
         if torch.backends.mps.is_available()
         else "cpu"
     )
+    if cfg.length_scale is None:
+        cfg.length_scale = (256 / cfg.max_cells) ** (1 / 3)
+    b_scale = cfg.max_cells / 256  # births per tick scale with N so growth takes the same ticks
+    births_train = round(cfg.max_births_train * b_scale)
+    births_eval = round(12 * b_scale)
+    assert cfg.max_cells == 256 or not (cfg.fit_frac > 0 or cfg.fit_val), "fit cache is 256-only"
     assert cfg.seed != VAL_SEED and cfg.seed not in bench.TEST_SEED_RANGE, "seed collides with val/test"
     rng = np.random.default_rng(cfg.seed)
     torch.manual_seed(cfg.seed)
@@ -282,6 +295,7 @@ def main() -> None:
         sigma_far=cfg.sigma_far,
         repel_r=cfg.repel_r,
         chemotaxis=cfg.chemotaxis,
+        length_scale=cfg.length_scale,
     ).to(device)
 
     if cfg.init_from is not None:
@@ -357,7 +371,10 @@ def main() -> None:
             if cfg.enc_lr_factor > 0:  # field weights drift, so the val fits go stale
                 val_fit = fit_val_set(encoder, dna_field, val_targets, cfg.fit_steps)
             return eval_val_fitted(encoder, nca, val_fit, val_targets, cfg.val_steps)
-        return eval_val_zero_shot(encoder, dna_field, nca, val_targets, cfg.val_steps, cfg.point_field)
+        return eval_val_zero_shot(
+            encoder, dna_field, nca, val_targets, cfg.val_steps, cfg.point_field,
+            cfg.n_input, births_eval,
+        )
 
     # Stage A: Fast pre-training of (ShapeEncoder + DNAField) with hard negatives
     pre_steps = 0 if cfg.init_from is not None else 3000
@@ -422,15 +439,19 @@ def main() -> None:
             rot = random_rotations(cfg.batch_size - n_fit, device)
             target = torch.einsum("bij,bnj->bni", rot, target)
 
-        dna = encoder(target)
+        if cfg.max_cells > cfg.n_input:  # encoder / field see the browser-sized input, loss sees all N
+            inp_in = target[:, torch.randperm(cfg.max_cells, device=device)[: cfg.n_input]]
+        else:
+            inp_in = target
+        dna = encoder(inp_in)
         if cfg.dna_noise > 0:
             dna = dna + cfg.dna_noise * torch.randn_like(dna)
         if cfg.dna_dropout > 0:
             dna = dna * (torch.rand_like(dna) > cfg.dna_dropout).to(dna.dtype)
         dna = torch.clamp(dna, -1.0, 1.0)
-        l_dna = dna_field_loss(dna_field, dna, target, n_neg=384)
+        l_dna = dna_field_loss(dna_field, dna, inp_in, n_neg=384)
 
-        fld = PointCloudField(target) if cfg.point_field else dna_field
+        fld = PointCloudField(inp_in) if cfg.point_field else dna_field
         if n_fit > 0:  # first n_fit items: frozen fitted field + fitted z (what the browser has)
             ci = torch.randint(0, fit_data["targets"].shape[0], (n_fit,), device=device)
             fitted = fit_cache.BatchedDNAField([p[ci] for p in fit_data["params"]])
@@ -449,7 +470,8 @@ def main() -> None:
             for cp, w_cp in zip(checkpoints, weights):
                 pos1, h1, alive1, mass1, _ = nca.rollout(
                     pos1, h1, alive1, mass1, dna, fld, steps=cp - done,
-                    max_births=cfg.max_births_train, fire_rate=cfg.fire_rate,
+                    max_births=births_train, fire_rate=cfg.fire_rate,
+                    checkpoint=cfg.grad_checkpoint,
                 )
                 done = cp
                 ch_i, cnt_i = weighted_chamfer_loss(pos1, alive1, mass1, target)
@@ -458,7 +480,7 @@ def main() -> None:
         else:
             pos1, h1, alive1, mass1, _ = nca.rollout(
                 pos, h, alive, mass, dna, fld, steps=cfg.t_grow,
-                max_births=cfg.max_births_train, fire_rate=cfg.fire_rate,
+                max_births=births_train, fire_rate=cfg.fire_rate, checkpoint=cfg.grad_checkpoint,
             )
             ch1, cnt1 = weighted_chamfer_loss(pos1, alive1, mass1, target)
 
@@ -467,7 +489,7 @@ def main() -> None:
         )
         pos2, h2, alive2, mass2, reg_births = nca.rollout(
             pos_c, h_c, alive_c, mass_c, dna, fld, steps=cfg.t_regrow,
-            max_births=cfg.max_births_train, fire_rate=cfg.fire_rate,
+            max_births=births_train, fire_rate=cfg.fire_rate, checkpoint=cfg.grad_checkpoint,
         )
         ch2, cnt2 = weighted_chamfer_loss(pos2, alive2, mass2, target)
 
@@ -532,7 +554,9 @@ def main() -> None:
     if cfg.bench_seeds > 0:  # shipped-pipeline bench (fit 600 -> 90 steps, dense reference + noise floor)
         for m in (encoder, dna_field, nca):
             m.eval()
-        mods = bench.Models(encoder, dna_field, nca, {})
+        mods = bench.Models(
+            encoder, dna_field, nca, {"max_cells": cfg.max_cells, "length_scale": cfg.length_scale}
+        )
         opts = bench.RunOpts(field_mode="points" if cfg.point_field else "fit")
         report = bench.run_bench(mods, cfg.bench_seeds, opts)
         (run_dir / "bench.json").write_text(json.dumps(report, indent=1) + "\n")

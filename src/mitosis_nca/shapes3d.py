@@ -43,7 +43,7 @@ def _sample_sdf_3d(inside_fn, n: int, rng: np.random.Generator) -> np.ndarray:
         return v * rad
 
     pts = np.concatenate(out, axis=0)[:n]
-    pts = _relax_3d(pts, inside_fn, iters=2)
+    pts = _relax_3d(pts, inside_fn, iters=2, min_dist=0.16 * (256 / n) ** (1 / 3))
     pts -= pts.mean(axis=0, keepdims=True)
     scale = float(np.linalg.norm(pts, axis=1).max()) + 1e-6
     return (pts / scale * 0.85).astype(np.float32)

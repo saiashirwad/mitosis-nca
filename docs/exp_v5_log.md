@@ -303,3 +303,112 @@ with half fitted fields, not 800; (2) one training run each; (3) val is 12 shape
 chamfer, a noisy selector. A cleaner retest would save the last-step ckpt, or select by bench-style metric,
 and use several training seeds. Not worth more compute until the real headroom items (twoblobs coverage, volume vs
 surface) are attacked, since neither fitted nor oracle fields fix them.
+
+
+## C5. More cells: grow 512 / 1024 instead of 256 (v5_C5_512, v5_C5_1024)
+
+**What changed.** model.py: `MitosisNCA.length_scale` s (default 1.0 = bit-identical; verified bunny/torus/twoblobs
+equal runs/bench/v4_ptsG.json). s multiplies every physical length (sigma_near/far, repel_r, field probe offset
+0.14, bud distance 0.095, dpos 0.08, chemotaxis step) and divides the absolute-length network inputs (Hox coord
+channels, local_coord), so the MLP sees the same numbers as at 256 cells. This is exactly "run the 256-cell
+system in a frame stretched by 1/s". s = (256/N)^(1/3): 0.794 at 512, 0.630 at 1024. `rollout(checkpoint=True)`
+recomputes each tick in backward (needed for 1024). shapes3d: relax distance scaled by s (unchanged at 256).
+bench.py: `--max-cells N`, `--length-scale`, `--max-births`, `--sigma-near/-far`, `--repel-r`, `--regrow-steps`; noise floor is
+N points drawn from the 8192-point reference (so floor shrinks with N); N=256 default is unchanged. Reported
+chamfer is ABSOLUTE (comparable across N); chamfer/floor_N uses the N-point floor. train_3d.py: `--max-cells`
+(targets have N points; encoder, point field and DNA loss still see a random 256-point subsample = browser input),
+`--length-scale`, `--grad-checkpoint`; births per tick scale with N/256. New scripts/render_cells.py.
+
+**Growth budget (torus, v4_ptsG, 90-tick-style rollout; births per tick b; all cells want to divide, so growth is
+birth-limited and the pool always fills):** ticks to fill ~ N/b + ~6.
+| N | b | ticks to full pool |
+| :-: | :-: | :-: |
+| 256 | 12 | ~30 |
+| 512 | 24 (scaled) / 12 | ~30 / ~50 |
+| 1024 | 48 (scaled) / 24 / 12 | ~30 / ~50 / ~100 |
+At the browser's 12 ticks/s the shipped 90 ticks (7.5 s) is plenty with scaled births (full at ~2.5 s). With b=12
+fixed, 1024 needs ~100 ticks (8.5 s). Cost per tick is O(N^2) (1024: 16x the pair work of 256). Physics
+length scale makes spreading 1/s slower, but 90 -> 113/143/200 steps changed nothing zero-shot (0.0565/0.0628/0.0626
+vs 0.0568/0.0635 at 90): not step-limited. Used 90 grow + 36 regrow ticks, b = 12N/256, everywhere.
+
+**Zero-shot** (v4_ptsG weights, scaled constants, no training): `.venv/bin/python scripts/bench.py --max-cells {512,1024} --out runs/bench/v5_C5_zs{N}.json`.
+
+**Fine-tune commands** (both from runs/v4_ptsG/model.pt with ptsG's flags: `--init-from runs/v4_ptsG/model.pt --lr 1e-4 --t-grow 45 --t-regrow 24 --fire-rate 1.0 --max-births-train 12 --dna-noise .08 --enc-lr-factor 0 --deep-supervision --saturation-weight .05 --rotate-augment --surface-frac .25 --point-field --ot-weight 1.0 --sigma-near .22 --sigma-far .52 --repel-r .11 --chemotaxis .15 --seed 42 --val-steps 90 --bench-seeds 0`; note `--lr 1e-4` from ptsG;
+a duplicated `--lr 2e-4` I put in front of 512 was overridden by it, so both runs used lr 1e-4):
+- 512: `.venv/bin/python scripts/train_3d.py --run-name v5_C5_512 --max-cells 512 --batch-size 6 --steps 600 --val-every 150 ...`
+  2784 s (4.6 s/step while sharing the GPU with the 1024 run; ~2.5-3 s/step alone), val (legacy chamfer, 512 targets):
+  init .0311, 150 **.0236 (selected)**, 300 .0282, 450 .0295, 600 .0404 (training loss rose after ~step 450).
+- 1024: `... --run-name v5_C5_1024 --max-cells 1024 --batch-size 4 --grad-checkpoint --steps 300 --val-every 100 --n-val 8 ...`
+  3499 s (~8.6 s/step alone, ~14 s shared). val: init .0623, 100 .0575, 200 .0585, 300 **.0504 (selected, last step)**.
+  Still improving at the end: undertrained, budget-limited. Colab was not used (allocation refused: 4 other sessions active).
+Memory: batch 12 at 512 and batch 4 at 1024 (with checkpointing) fit on MPS; s/step measured above.
+
+### Bench (3 seeds, abs chamfer mean +- fit-noise std; floors are N-point floors, ctrl = v5_C1ctrl)
+| shape | floor256 | floor512 | floor1024 | ptsG@256 | zs@512 | ft@512 | zs@1024 | ft@1024 | ctrl@256 |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| bunny | 0.0285 | 0.0213 | 0.0163 | 0.0464 ± 0.0007 | 0.0459 ± 0.0020 | 0.0432 ± 0.0012 | 0.0545 ± 0.0027 | 0.0463 ± 0.0019 | 0.0469 ± 0.0007 |
+| teapot | 0.0289 | 0.0216 | 0.0163 | 0.0435 ± 0.0003 | 0.0430 ± 0.0006 | 0.0402 ± 0.0007 | 0.0558 ± 0.0007 | 0.0478 ± 0.0012 | 0.0437 ± 0.0012 |
+| starfish3d | 0.0433 | 0.0360 | 0.0306 | 0.0438 ± 0.0004 | 0.0445 ± 0.0005 | 0.0423 ± 0.0004 | 0.0565 ± 0.0003 | 0.0409 ± 0.0007 | 0.0449 ± 0.0002 |
+| torus | 0.0527 | 0.0441 | 0.0377 | 0.0612 ± 0.0004 | 0.0716 ± 0.0002 | 0.0711 ± 0.0005 | 0.0965 ± 0.0009 | 0.0784 ± 0.0025 | 0.0611 ± 0.0009 |
+| helix | 0.0417 | 0.0345 | 0.0293 | 0.0455 ± 0.0003 | 0.0522 ± 0.0012 | 0.0519 ± 0.0006 | 0.0669 ± 0.0024 | 0.0668 ± 0.0008 | 0.0476 ± 0.0011 |
+| trefoil | 0.0369 | 0.0306 | 0.0260 | 0.0422 ± 0.0004 | 0.0448 ± 0.0005 | 0.0436 ± 0.0004 | 0.0653 ± 0.0019 | 0.0469 ± 0.0006 | 0.0442 ± 0.0010 |
+| mug | 0.0525 | 0.0432 | 0.0365 | 0.0547 ± 0.0008 | 0.0588 ± 0.0011 | 0.0539 ± 0.0011 | 0.0738 ± 0.0034 | 0.0620 ± 0.0016 | 0.0547 ± 0.0002 |
+| letterE | 0.0268 | 0.0224 | 0.0189 | 0.0374 ± 0.0005 | 0.0418 ± 0.0009 | 0.0401 ± 0.0008 | 0.0538 ± 0.0010 | 0.0436 ± 0.0006 | 0.0367 ± 0.0012 |
+| twoblobs | 0.0316 | 0.0265 | 0.0225 | 0.1327 ± 0.0040 | 0.1251 ± 0.0014 | 0.1289 ± 0.0013 | 0.0570 ± 0.0006 | 0.1029 ± 0.0279 | 0.1336 ± 0.0013 |
+| plate_hole | 0.0330 | 0.0274 | 0.0232 | 0.0362 ± 0.0006 | 0.0405 ± 0.0001 | 0.0359 ± 0.0004 | 0.0553 ± 0.0005 | 0.0380 ± 0.0003 | 0.0363 ± 0.0006 |
+| **mean all** | 0.0376 | 0.0308 | 0.0257 | 0.0544 | 0.0568 | 0.0551 | 0.0635 | 0.0574 | 0.0550 |
+| **mean readme4** | 0.0384 | 0.0308 | 0.0252 | 0.0487 | 0.0513 | 0.0492 | 0.0658 | 0.0533 | 0.0491 |
+| **mean ood** | 0.0371 | 0.0308 | 0.0261 | 0.0581 | 0.0606 | 0.0591 | 0.0620 | 0.0600 | 0.0588 |
+
+| headline (mean of 10) | ptsG@256 | zs@512 | ft@512 | zs@1024 | ft@1024 | ctrl@256 |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|
+| abs chamfer | 0.0544 | 0.0568 | 0.0551 | 0.0635 | 0.0574 | 0.0550 |
+| chamfer / floor_N | 1.53 | 1.94 | 1.88 | 2.57 | 2.35 | 1.54 |
+| outside frac | 0.2758 | 0.3243 | 0.3212 | 0.3978 | 0.4016 | 0.2840 |
+| regrow chamfer | 0.0546 | 0.0563 | 0.0542 | 0.0627 | 0.0575 | 0.0499 |
+| c2r | 0.0257 | 0.0309 | 0.0311 | 0.0399 | 0.0406 | 0.0264 |
+| r2c | 0.0830 | 0.0828 | 0.0792 | 0.0872 | 0.0741 | 0.0836 |
+
+Mean abs chamfer excluding twoblobs (9 shapes): ptsG 0.0456, zs512 0.0493, ft512 0.0469, zs1024 0.0642,
+ft1024 0.0523, ctrl 0.0462.
+
+**Verdict: more cells do NOT help with the current training; null/negative result.**
+- Absolute chamfer (what the user sees) at 256 is 0.0544 (ctrl 0.0550); 512 fine-tuned 0.0551 (same within noise;
+  zero-shot 0.0568); 1024 fine-tuned 0.0574 (zero-shot 0.0635). Relative to the lower floor_N the models get worse
+  (1.53 -> 1.88 -> 2.35x). The cause is accuracy, not coverage: c2r (cells off the shape) rises 0.0257 -> 0.031 -> 0.041
+  and outside-fraction 0.28 -> 0.32 -> 0.40, while r2c (coverage) improves slightly at 1024 (0.083 -> 0.074).
+- ft512 vs ptsG per shape (fit std ~0.001): better on bunny 0.0464->0.0432, teapot 0.0435->0.0402, starfish 0.0438->0.0423,
+  plate_hole/mug equal (noise); worse on torus 0.061->0.071, helix 0.0455->0.0519, letterE 0.0374->0.0401, trefoil.
+- twoblobs improves only at 1024 (0.133 -> 0.103 +- 0.028 fine-tuned; 0.057 zero-shot, a one-run lead that fine-tuning
+  lost): unexplained. Zero-shot 1024 is the only thing that fixes it and fine-tuning destroys it.
+- Renders (docs/media/v5/cells_{512,1024}_{bunny,torus,helix,letterE}.png, LOOKED AT): more cells are denser but
+  NOT better shaped. The torus and letterE keep a stranded cluster of cells at the origin seed (inside the hole /
+  gap), the E is a lumpy blob with ragged limbs at 1024, the helix is thicker/fuzzier. The 256 version is cleaner.
+  The origin seed falls outside these shapes; at smaller step size the seed's offspring escape more slowly and the
+  field (a 256-point-fit with 0.095 resolution) gives no gradient to pull cells out of hole centres.
+- Caveats: one training run per N, 300-600 steps, val-selected (512 = step 150), no multi-seed training variance;
+  lr 1e-4 (not tuned); the field, encoder and DNA loss still only see 256 input points, and the point-field radius
+  (0.095) is a 256-point resolution, so the field itself, not the cell count, is probably the limit. Floor_N drop
+  (0.038 -> 0.031 -> 0.026) is an upper bound on what N can buy.
+- Next if pursued: seed inside the shape / delete cells outside it, a field with N-scaled radius, longer fine-tune
+  with lower lr, and an N-aware bench input (denser than 256 browser input).
+
+### What web/src would need for N cells (NOT implemented)
+1. sim.ts: `N_SLOTS` 256 -> N (buffers, dispatch ceil(N/64), `used` array, flash/pos/h buffers scale automatically);
+   `NUM_LINK_PAIRS` = N(N-1)/2 (1024: 523k instances, most are culled by the 0.25 distance test in the vertex
+   shader; use a neighbour list or scale the cutoff to 0.25*s instead of drawing all pairs).
+2. Birth kernel (workgroupSize 1, loops `maxBirths * N_SLOTS`): set `maxBirths: 12` -> round(12*N/256) (writeUniforms,
+   sim.ts ~line 827); it is a single thread, 48*1024 iterations per tick is fine but should be parallel-reduced if N grows.
+3. Constants that must take the scale s = (256/N)^(1/3) (add `lengthScale` to the uniform params and to
+   `manifest`/export_web.py from the checkpoint config): sigmaNear, sigmaFar, repelR (can be pre-multiplied in the
+   manifest), the probe offset `pd = 0.14` (line 240) -> 0.14*s, `0.08 * tanh` dpos (lines 283-285) -> 0.08*s,
+   chemotaxis `chemoK` (line 295) -> s*chemoK, bud offset `0.095` (line 359) -> 0.095*s. `0.28 * fRep` and the soft wall
+   (1.2) are unchanged (fRep already scales via repelR).
+4. Network inputs with absolute length: simplest is to store the Hox coord channels h[0..2] in the stretched frame
+   (coord/s) in hIn/hOut; then z[0..2], their means and gradients (z[16..], z[48..]...) and localCoord (z[146..148])
+   are already perceived correctly. Multiply localCoord by s before every `evalDnaProbe` (field frame), and when
+   adding step displacement or the bud offset to the stored coord divide by s. (Alternative: keep the field frame and
+   divide at the 3 perception reads.) Needs a checkpoint trained or tested at that N (zero-shot is worse, above).
+5. Genome fit / shapes.ts stay at 256 input points (TARGET_PTS, N_QUERY), `Cells ... /256` text in App.svelte
+   (lines 226, 232) and the survivors/aliveCount loops use N_SLOTS. Step budget: 12 ticks/s * 90 ticks stays fine with
+   scaled births; per tick GPU cost is ~(N/256)^2 (16x at 1024).

@@ -266,6 +266,8 @@ def load_models(ckpt: Path, device: torch.device) -> Models:
     for x in (enc, dfd, nca):
         x.to(device).eval()
     meta = {k: m.get(k) for k in ("sigma_near", "sigma_far", "repel_r", "chemotaxis")}
+    meta["max_cells"] = int(m.get("max_cells") or N_INPUT)
+    meta["length_scale"] = m.get("length_scale")  # None -> derived from max_cells
     return Models(enc, dfd, nca, meta)
 
 
@@ -355,10 +357,11 @@ def grow(
     state=None,
     max_births: int = 12,
     fire_rate: float = 1.0,
+    max_cells: int = N_INPUT,
 ):
     """Roll the NCA. state=None starts from the single seed cell. Returns (pos, h, alive, mass)."""
     if state is None:
-        state = nca.init_embryo(1, N_INPUT, z.device)
+        state = nca.init_embryo(1, max_cells, z.device)
     pos, h, alive, mass, _ = nca.rollout(
         *state, z, field, steps=steps, max_births=max_births, fire_rate=fire_rate
     )
@@ -454,7 +457,16 @@ class RunOpts:
     steps: int = 90
     fit_steps: int = 600
     regrow_steps: int = REGROW_STEPS
-    max_births: int = 12
+    max_births: int | None = None
+    """Births per tick. None -> 12 * max_cells / 256 (12 at 256, the browser value)."""
+    max_cells: int | None = None
+    """Cell pool / noise-floor size N. None -> the checkpoint's max_cells (256 for v4 ckpts)."""
+    length_scale: float | None = None
+    """None -> checkpoint's, else (256 / N)^(1/3). Multiplies all physics lengths (see model.py)."""
+    sigma_near: float | None = None
+    sigma_far: float | None = None
+    repel_r: float | None = None
+    """Override the checkpoint's BASE constants (still multiplied by length_scale)."""
     fire_rate: float = 1.0
     z_noise: float = 0.0
     """Std of noise added to the encoder z before the fit (browser: 0)."""
@@ -470,6 +482,21 @@ class RunOpts:
     seed_mode: str = "origin"
     """'origin' (default), 'centroid' (input point nearest the input centroid), 'maxfield'
     (grid point of max fitted-field logit) (B4)."""
+
+
+def resolve_physics(models: Models, opts: RunOpts) -> tuple[MitosisNCA, int, int, float]:
+    """(nca copy with scaled physics, N cells, births per tick, length scale). 256 -> unchanged."""
+    n = opts.max_cells or models.meta.get("max_cells") or N_INPUT
+    ck_n = models.meta.get("max_cells") or N_INPUT
+    ck_s = models.meta.get("length_scale") if n == ck_n else None
+    s = opts.length_scale or ck_s or (N_INPUT / n) ** (1 / 3)
+    births = opts.max_births or max(1, round(12 * n / N_INPUT))
+    nca = copy.deepcopy(models.nca)
+    nca.length_scale = float(s)
+    for k in ("sigma_near", "sigma_far", "repel_r"):
+        if getattr(opts, k) is not None:
+            setattr(nca, k, getattr(opts, k))
+    return nca, int(n), int(births), float(s)
 
 
 def run_shape(
@@ -505,7 +532,8 @@ def run_shape(
         fld, zf = PointCloudField(inp), z0
     else:
         fld, zf = models.dfd, z0
-    nca, fz, ffld = models.nca, zf, fld
+    nca, n_cells, max_births, _ = resolve_physics(models, opts)
+    fz, ffld = zf, fld
     if opts.nca_z != "fit":
         fz = torch.zeros_like(zf) if opts.nca_z == "zero" else train_pool_mean_z(models).to(dev)
         ffld = BoundField(fld, zf)
@@ -517,25 +545,25 @@ def run_shape(
         seed_pos = max_field_point(fld, zf)
     if seed_pos is not None:
         out_seed = [round(float(v), 3) for v in seed_pos]
-    state0 = nca.init_embryo(1, N_INPUT, dev, seed_pos=seed_pos)
+    state0 = nca.init_embryo(1, n_cells, dev, seed_pos=seed_pos)
     sched1: list[int] = []
     sched2: list[int] = []
     if opts.nca_mode == "physics":
         # Record the learned NCA's per-step births on this field, then replay them randomly.
         st = grow_loop(
-            nca, ffld, fz, opts.steps, state0, opts.max_births, opts.fire_rate, record=sched1
+            nca, ffld, fz, opts.steps, state0, max_births, opts.fire_rate, record=sched1
         )
         grow_loop(
-            nca, ffld, fz, opts.regrow_steps, amputate_x(st), opts.max_births, opts.fire_rate,
+            nca, ffld, fz, opts.regrow_steps, amputate_x(st), max_births, opts.fire_rate,
             record=sched2,
         )
         nca = copy.deepcopy(nca)
         nca.cell_mlp = RandomDivMLP(nca.channels, nca.dim)
         state = grow_loop(
-            nca, ffld, fz, opts.steps, state0, opts.max_births, opts.fire_rate, births=sched1
+            nca, ffld, fz, opts.steps, state0, max_births, opts.fire_rate, births=sched1
         )
     else:
-        state = grow_loop(nca, ffld, fz, opts.steps, state0, opts.max_births, opts.fire_rate)
+        state = grow_loop(nca, ffld, fz, opts.steps, state0, max_births, opts.fire_rate)
     pos, _, alive, mass = state
     live = alive[0] > 0.5
     out = cloud_metrics(pos[0][live], ref, shape.thr)
@@ -544,7 +572,7 @@ def run_shape(
     cut = amputate_x(state)
     out["n_after_cut"] = int((cut[2][0] > 0.5).sum())
     rg = grow_loop(
-        nca, ffld, fz, opts.regrow_steps, cut, opts.max_births, opts.fire_rate,
+        nca, ffld, fz, opts.regrow_steps, cut, max_births, opts.fire_rate,
         births=sched2 if opts.nca_mode == "physics" else None,
     )
     rlive = rg[2][0] > 0.5
@@ -558,8 +586,8 @@ def run_shape(
     return out
 
 
-def noise_floor(shape: TestShape, draws: int = 10) -> dict[str, float]:
-    """A perfect model's score: 256 points drawn from the dense reference, scored like model cells.
+def noise_floor(shape: TestShape, draws: int = 10, n: int = N_INPUT) -> dict[str, float]:
+    """A perfect model's score: n (default 256) points drawn from the dense reference.
 
     iid draw (the spec) and farthest-point draw (what a well-spread 256-cell model could reach).
     The drawn points are removed from the reference first so they do not match themselves.
@@ -571,16 +599,17 @@ def noise_floor(shape: TestShape, draws: int = 10) -> dict[str, float]:
     for kind in ("iid", "fps"):
         for _ in range(draws):
             if kind == "iid":
-                idx = rng.choice(len(ref), N_INPUT, replace=False)
+                idx = rng.choice(len(ref), n, replace=False)
             else:
-                sub = rng.choice(len(ref), 2048, replace=False)
-                first = _fps_3d(shape.ref[sub][rng.permutation(2048)], N_INPUT)
+                n_sub = min(len(ref), max(2048, 4 * n))
+                sub = rng.choice(len(ref), n_sub, replace=False)
+                first = _fps_3d(shape.ref[sub][rng.permutation(n_sub)], n)
                 idx = sub[torch.cdist(torch.from_numpy(first), ref[sub]).argmin(dim=1).numpy()]
             keep = np.ones(len(ref), bool)
             keep[idx] = False
             cells = ref[idx]
             m = cloud_metrics(cells, ref[keep], shape.thr)
-            ones = torch.ones(1, N_INPUT)
+            ones = torch.ones(1, n)
             m["legacy"] = _legacy(cells.unsqueeze(0), ones, ones, inp)
             suffix = "" if kind == "iid" else "_fps"
             for k, v in m.items():
@@ -604,12 +633,16 @@ def run_bench(
     """Run the whole test set. RNG state of the caller is preserved. Returns a JSON-able dict."""
     opts = opts or RunOpts()
     t0 = time.perf_counter()
-    res: dict = {"bench_version": BENCH_VERSION, "opts": asdict(opts), "seeds": seeds, "shapes": {}}
+    _, n_cells, max_births, scale = resolve_physics(models, opts)
+    res: dict = {
+        "bench_version": BENCH_VERSION, "opts": asdict(opts), "seeds": seeds, "shapes": {},
+        "resolved": {"max_cells": n_cells, "max_births": max_births, "length_scale": scale},
+    }
     with preserve_rng():
         for name, shape in build_test_set(names).items():
             runs = [run_shape(models, shape, s, opts) for s in range(seeds)]
             entry = {
-                "floor": noise_floor(shape),
+                "floor": noise_floor(shape, n=n_cells),
                 "spacing": shape.spacing,
                 "thr": shape.thr,
                 "runs": runs,
@@ -710,6 +743,17 @@ class BenchConfig:
     """Seed position: 'origin' (default), 'centroid', 'maxfield' (B4)."""
     shapes: list[str] | None = None
     """Subset of shapes (default all 10)."""
+    max_cells: int | None = None
+    """Cells N to grow and noise-floor size (default: the checkpoint's, 256 for v4/v5-C1 ckpts)."""
+    length_scale: float | None = None
+    """Physics length scale (default (256/N)^(1/3); the checkpoint's wins when N matches it)."""
+    max_births: int | None = None
+    """Births per tick (default 12 * N / 256)."""
+    sigma_near: float | None = None
+    sigma_far: float | None = None
+    repel_r: float | None = None
+    """Base-constant overrides (still multiplied by length_scale)."""
+    regrow_steps: int = REGROW_STEPS
     out: Path | None = None
     """JSON output path (default runs/bench/<ckpt dir name>.json)."""
 
@@ -726,6 +770,13 @@ def main() -> None:
         nca_z=cfg.nca_z,
         z_init=cfg.z_init,
         seed_mode=cfg.seed_mode,
+        max_cells=cfg.max_cells,
+        length_scale=cfg.length_scale,
+        max_births=cfg.max_births,
+        sigma_near=cfg.sigma_near,
+        sigma_far=cfg.sigma_far,
+        repel_r=cfg.repel_r,
+        regrow_steps=cfg.regrow_steps,
     )
     print(f"bench {BENCH_VERSION} ckpt={cfg.ckpt} device={dev} physics={models.meta}", flush=True)
     res = run_bench(models, cfg.seeds, opts, names=cfg.shapes)
