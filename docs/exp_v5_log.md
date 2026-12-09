@@ -358,3 +358,52 @@ remove the mug regression, worth one Colab run next). Control v5_C1ctrl exists (
 (b) K=128 field evals per step (shared by all cells: about as costly as 18 cells' stencils) plus a K x N density pass
 (a reduction over cells: separate compute pass writing K weights) and N x K read in the cell pass, plus a per-step PRNG for the
 points; cheap in total but needs a new WGSL pass and a cell-count-independent random source; also nondeterministic unless seeded.
+
+## C6b. Fine-tune with fill_attract ON (v4_ptsG init), branch exp/v5-c6-long-range-chemotaxis
+
+**What changed:** scripts/train_3d.py: new config fields `fill_k` (32), `fill_gate` (0.0), `save_every` (saves current, not
+best-val, weights to model_step<N>.pt). fill_k/fill_gate are passed to MitosisNCA for rollouts (same physics as eval)
+and stored in the checkpoint config (bench.load_models already reads them). Best-val selection returned step 100 (almost the
+init, max |dW| 0.004) in both runs, so model.pt is NOT used; all numbers are from the step checkpoints.
+Two Colab runs (L4 / T4), 600 steps, v4_ptsG recipe (batch 12, lr 1e-4, t_grow 45, fire 1.0, deep-sup, rotate, surface 0.25,
+point-field, OT 1.0, dna-noise 0.08, enc-lr-factor 0, repel 0.11, chemotaxis 0.15), plus fill K=128, rho 1.5:
+`python scripts/train_3d.py --init-from runs/v4_ptsG/model.pt --steps 600 --batch-size 12 --lr 1e-4 --t-grow 45 --t-regrow 24 --fire-rate 1.0 --max-births-train 12 --dna-noise 0.08 --enc-lr-factor 0.0 --deep-supervision --saturation-weight 0.05 --rotate-augment --surface-frac 0.25 --val-every 100 --repel-r 0.11 --chemotaxis 0.15 --point-field --ot-weight 1.0 --val-steps 90 --bench-seeds 0 --save-every 150 --fill-k 128 --fill-rho 1.5 --fill-attract {1.5|3.0} --run-name v5_C6ft{15|30}` via scripts/colab_job.sh (sessions stopped).
+Bench: `.venv/bin/python scripts/bench.py --ckpt runs/<run>/model_step<N>.pt --seeds 3 --out runs/bench/<run>_s<N>.json` (MPS; fill
+physics read from the checkpoint config). Control column v5_C1ctrl = another agent's plain fine-tune (selected ckpt).
+
+### chamfer/floor, 3 seeds
+| cfg | mean | outside | regrow | bunny | teapot | starfish | torus | helix | trefoil | mug | letterE | twoblobs | plate_hole |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| v4_ptsG | 1.528 | 0.276 | 0.0546 | 1.63 | 1.50 | 1.01 | 1.16 | 1.09 | 1.14 | 1.04 | 1.39 | 4.20 | 1.10 |
+| v5_C1ctrl (plain ft) | 1.543 | 0.284 | 0.0499 | 1.65 | 1.51 | 1.04 | 1.16 | 1.14 | 1.20 | 1.04 | 1.37 | 4.23 | 1.10 |
+| eval-only fill s1.5 | 1.309 | 0.293 | 0.0499 | 1.63 | 1.50 | 1.01 | 1.16 | 1.08 | 1.16 | 1.08 | 1.41 | 1.96 | 1.10 |
+| eval-only fill s3 | 1.274 | 0.290 | 0.0463 | 1.61 | 1.51 | 1.01 | 1.18 | 1.09 | 1.17 | 1.15 | 1.40 | 1.50 | 1.11 |
+| ft15 step150 | 1.308 | 0.298 | 0.0480 | 1.64 | 1.49 | 1.02 | 1.18 | 1.11 | 1.17 | 1.05 | 1.44 | 1.88 | 1.11 |
+| ft15 step300 | 1.431 | 0.301 | 0.0520 | 1.70 | 1.49 | 1.06 | 1.24 | 1.12 | 1.20 | 1.06 | 1.50 | 2.75 | 1.19 |
+| ft15 step450 | 1.397 | 0.304 | 0.0495 | 1.73 | 1.52 | 1.09 | 1.29 | 1.14 | 1.20 | 1.05 | 1.49 | 2.26 | 1.19 |
+| ft15 step600 | 1.357 | 0.315 | 0.0521 | 1.76 | 1.52 | 1.07 | 1.24 | 1.14 | 1.21 | 1.02 | 1.54 | 1.91 | 1.16 |
+| ft30 step150 | 1.302 | 0.296 | 0.0467 | 1.65 | 1.49 | 1.03 | 1.19 | 1.10 | 1.19 | 1.19 | 1.36 | 1.71 | 1.11 |
+| ft30 step300 | 1.299 | 0.291 | 0.0470 | 1.72 | 1.52 | 1.06 | 1.16 | 1.14 | 1.17 | 1.19 | 1.35 | 1.60 | 1.08 |
+| ft30 step450 | 1.301 | 0.291 | 0.0468 | 1.68 | 1.56 | 1.03 | 1.19 | 1.13 | 1.15 | 1.19 | 1.41 | 1.63 | 1.05 |
+| ft30 step600 | 1.292 | 0.293 | 0.0466 | 1.67 | 1.55 | 1.03 | 1.18 | 1.12 | 1.15 | 1.19 | 1.37 | 1.58 | 1.08 |
+
+### 8 seeds (runs/bench/v5_C6{ctl8,eval15_8,ft15_s150_8,ft30_s600_8}.json)
+| cfg | mean | outside | regrow | mug | letterE | twoblobs | torus | trefoil | bunny |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| v4_ptsG | 1.537 | 0.275 | 0.0548 | 1.04+-0.02 | 1.41+-0.03 | 4.26+-0.13 | 1.17+-0.01 | 1.15+-0.02 | 1.65+-0.03 |
+| eval-only fill s1.5 | 1.335 | 0.289 | 0.0512 | 1.09+-0.03 | 1.42+-0.03 | 2.15+-0.76 | 1.19+-0.05 | 1.17+-0.02 | 1.64+-0.03 |
+| ft15 step150 | 1.317 | 0.297 | 0.0511 | 1.05+-0.03 | 1.45+-0.03 | 1.92+-0.18 | 1.20+-0.04 | 1.18+-0.02 | 1.65+-0.02 |
+| ft30 step600 | 1.296 | 0.290 | 0.0467 | 1.19+-0.02 | 1.38+-0.04 | 1.58+-0.09 | 1.21+-0.03 | 1.16+-0.02 | 1.67+-0.02 |
+
+**Verdict: no real gain from fine-tuning.** (1) Fine-tune at strength 1.5 does not beat eval-only: step150 equals it
+(1.308 vs 1.309), later steps get worse (step300 1.43) as torus/letterE/plate_hole/bunny degrade; val chamfer also rose
+0.0206 -> 0.0241. (2) Strength 3: 1.292-1.302 vs eval-only 1.274, i.e. the NCA did not adapt; mug stays +15-19% (1.04 -> 1.19,
+far outside noise) at every checkpoint, so training did not remove the mug cost. (3) Gains over v4_ptsG are almost all twoblobs
+(4.2x -> 1.6-1.9x); other shapes are flat or slightly worse (ft15_s150 torus/trefoil/letterE +0.03-0.04 = 1-2 sigma, so
+borderline). 8-seed: ft15_s150 1.317 vs eval-only s1.5 1.335 is within noise (twoblobs eval-only std 0.76). One training run
+per config, no training-seed repeats, so small differences are not resolved. Best "hurts nothing beyond noise": ft15 step150 or
+eval-only s1.5 (mug +4%); neither is a clear improvement over the other, and ft15 step150 is nearly the init (just 150 steps).
+Render (docs/media/v5/c6_finetune_fill.png): the twoblobs gain is only ~4-5 stray cells reaching blob 2 (no real filling of it);
+mug/letterE look the same except ft30 mug cavity a bit more ragged. Recommendation: keep fill_attract eval-only (s1.5, rho 1.5, K128)
+if used at all; do not spend more compute on fine-tuning it. No control for this exact recipe without fill was run (v5_C1ctrl
+is a different recipe: 800 steps, selected ckpt).
