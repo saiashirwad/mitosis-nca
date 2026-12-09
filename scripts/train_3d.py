@@ -106,6 +106,12 @@ class Train3DConfig:
     """Opt-in attraction to under-filled tissue strength; stored in checkpoint."""
     fill_rho: float = 3.0
     """Cell density counted as filled for fill_attract."""
+    fill_k: int = 32
+    """Random probe points per step for fill_attract (stored in checkpoint)."""
+    fill_gate: float = 0.0
+    """fill_attract gate: scale the pull by (1 - own field occupancy) (stored in checkpoint)."""
+    save_every: int = 0
+    """If > 0, also save the *current* (not best-val) weights to model_step<N>.pt every N steps."""
     point_field: bool = False
     """Cells read occupancy from the target points directly (PointCloudField) instead of DNAField+ES."""
     ot_weight: float = 0.0
@@ -291,6 +297,8 @@ def main() -> None:
         lr_chemo=cfg.lr_chemo,
         fill_attract=cfg.fill_attract,
         fill_rho=cfg.fill_rho,
+        fill_k=cfg.fill_k,
+        fill_gate=cfg.fill_gate,
     ).to(device)
 
     if cfg.init_from is not None:
@@ -505,6 +513,17 @@ def main() -> None:
                     "dna_field": {k: v.detach().cpu().clone() for k, v in dna_field.state_dict().items()},
                     "nca": {k: v.detach().cpu().clone() for k, v in nca.state_dict().items()},
                 }
+
+        if cfg.save_every > 0 and step % cfg.save_every == 0:
+            torch.save(
+                {
+                    "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
+                    "encoder": encoder.state_dict(),
+                    "dna_field": dna_field.state_dict(),
+                    "nca": nca.state_dict(),
+                },
+                run_dir / f"model_step{step}.pt",
+            )
 
         if step == 1 or step % 50 == 0 or step == cfg.steps:
             elapsed = time.perf_counter() - t0

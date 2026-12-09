@@ -464,7 +464,12 @@ class RunOpts:
     z_noise: float = 0.0
     """Std of noise added to the encoder z before the fit (browser: 0)."""
     field_mode: str = "fit"
-    """'fit' = browser pipeline; 'frozen' = un-fitted DNAField; 'points' = PointCloudField."""
+    """'fit' = browser pipeline; 'frozen' = un-fitted DNAField; 'points' = PointCloudField on the
+    256 input points (no fit; shippable); 'oracle' = PointCloudField on the dense reference
+    (upper bound, NOT shippable)."""
+    pc_radius: float = 0.095
+    pc_width: float = 0.05
+    """PointCloudField radius / width (the training values are the defaults)."""
     nca_mode: str = "learned"
     """'learned' = the checkpoint's NCA; 'physics' = RandomDivMLP baseline (ablation B1)."""
     nca_z: str = "fit"
@@ -517,7 +522,9 @@ def run_shape(
     elif opts.field_mode == "fit":
         fld, zf = fit_genome(models.dfd, z0, inp, opts.fit_steps)
     elif opts.field_mode == "points":
-        fld, zf = PointCloudField(inp), z0
+        fld, zf = PointCloudField(inp, opts.pc_radius, opts.pc_width), z0
+    elif opts.field_mode == "oracle":
+        fld, zf = PointCloudField(ref.unsqueeze(0), opts.pc_radius, opts.pc_width), z0
     else:
         fld, zf = models.dfd, z0
     nca, fz, ffld = models.nca, zf, fld
@@ -724,6 +731,11 @@ class BenchConfig:
     """z fed to the NCA: 'fit' (default), 'zero' (B2) or 'mean' (B2b)."""
     z_init: str = "enc"
     """Genome-fit start: 'enc' (default) or 'mean' pool z (B3)."""
+    field_mode: str = "fit"
+    """'fit' (browser pipeline), 'points' (PointCloudField from the 256 input points, no fit),
+    'oracle' (PointCloudField from the dense reference; upper bound only), 'frozen'."""
+    pc_radius: float = 0.095
+    pc_width: float = 0.05
     seed_mode: str = "origin"
     """Seed position: 'origin' (default), 'centroid', 'maxfield' (B4)."""
     lr_chemo: float | None = None
@@ -753,6 +765,9 @@ def main() -> None:
         nca_mode=cfg.nca_mode,
         nca_z=cfg.nca_z,
         z_init=cfg.z_init,
+        field_mode=cfg.field_mode,
+        pc_radius=cfg.pc_radius,
+        pc_width=cfg.pc_width,
         seed_mode=cfg.seed_mode,
         lr_chemo=cfg.lr_chemo,
         fill_attract=cfg.fill_attract,
