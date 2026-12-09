@@ -10,43 +10,36 @@ None of these are in the training set (training uses procedural creatures only).
 
 ## How it works
 
-Three small MLPs, 75,288 floats in total (`web/public/weights.bin`). One forward pass per cell per tick, all on the GPU.
+A PointNet encodes the mesh into a latent `z`. An occupancy field `f(xyz, z)` is then fitted to that mesh at test time. A shared cell MLP, which sees only its neighbours and `f` at its own position, grows one seed cell into 256 that fill the field.
 
 ```mermaid
-%%{init: {"flowchart": {"wrappingWidth": 400}}}%%
-flowchart TB
-  M["Dropped mesh"] -->|"farthest-point sample"| P["256 target points"]
+flowchart LR
+  mesh["Mesh<br/>256 points"] --> enc["PointNet<br/>encoder"]
+  enc -- "z ∈ ℝ⁴⁸ (init)" --> field["Occupancy field<br/>f(xyz, z) → p(tissue)"]
+  mesh -. "test-time fit · BCE<br/>600 Adam steps on z + f" .-> field
 
-  subgraph enc["1 · ShapeEncoder · 20k params · once, CPU"]
-    E1["per point<br/>3 → 64 → 64 → 64"] --> E2["max ‖ mean pool<br/>→ 128"] --> E3["128 → 64 → 48<br/>tanh"]
+  subgraph grow["Grow: 1 seed cell → 256"]
+    nca["Shared cell MLP<br/>(neural cellular automaton)"] -- "move · divide · update state" --> cells(("cells"))
+    cells -- "neighbour features" --> nca
   end
-  P --> E1
-  E3 --> DNA["DNA<br/>48 floats"]
+  field -- "p at the cell's own coord" --> nca
 
-  subgraph field["2 · DNAField · 7.5k params"]
-    F["(xyz, DNA)<br/>51 → 64 → 64 → 1<br/>tissue here?"]
-  end
-  DNA --> F
-
-  subgraph tune["Genome fine-tune · GPU"]
-    Q["1,024 query points per step<br/>on-mesh · chord midpoints<br/>near-surface · uniform"] --> BCE["BCE vs.<br/>within 0.095 of mesh"]
-  end
-  P --> Q
-  F --> BCE
-  BCE -. "600 Adam steps<br/>update DNA + DNAField" .-> F
-
-  subgraph cell["3 · Cell NCA · 48k params · every live cell, every tick"]
-    IN["<b>Percept · 204</b><br/>own state h · 16<br/>neighbour means · 32<br/>directional gradients · 96<br/>log density · 2<br/>Hox coord · 3<br/>DNAField probes · 7<br/>DNA · 48"]
-    IN --> MLP["<b>MLP</b><br/>204 → 128 → 128 → 39"]
-    MLP --> OUT["<b>Outputs · 39</b><br/>Δh · 16<br/>move · 3<br/>divide logit · 1<br/>bud direction · 3<br/>daughter Δh · 16"]
-    OUT --> MOVE["<b>Move</b><br/>own move<br/>+ repulsion<br/>+ chemotaxis up field<br/>+ soft wall"]
-    OUT --> DIV["<b>Divide</b><br/>up to 12 cells with p > 0.5<br/>bud a daughter 0.095 away"]
-  end
-  F -->|"probed at Hox coord<br/>± 0.14 per axis"| IN
-  DNA --> IN
+  classDef frozen fill:#444,stroke:#888,color:#fff
+  classDef tuned fill:#b85c00,stroke:#ffa040,color:#fff
+  class enc,nca frozen
+  class field tuned
 ```
 
-A cell never sees global position. Its Hox coord (`h[0:3]`) is a running estimate reconciled with neighbours' coords, so it reads the genome only at "where it thinks it is". Everything else it knows comes from neighbours within two Gaussian radii (σ 0.22 near, 0.52 far).
+Gray is frozen in the browser; orange is re-fitted per mesh. Offline, all three are trained jointly on procedural shapes: BCE on the field, Chamfer + optimal transport on the grown cells, also after cutting a chunk off so it learns to regrow.
+
+| | |
+| :--- | :--- |
+| **Cell sees** (204) | own state (16), Gaussian-weighted neighbour means and directional gradients at two radii (128), density (2), `z` (48) |
+| **Cell's position** | its own coordinate estimate (3), agreed with neighbours; no global position |
+| **Field probe** (7) | `p` at that coordinate and ±0.14 along each axis |
+| **Cell outputs** (39) | state update (16), move (3), divide logit (1), bud direction (3), daughter state (16) |
+| **Physics** | repulsion, drift up the field's gradient, soft wall; up to 12 divisions per tick |
+| **Size** | encoder 20k · field 7.5k · cell MLP 48k params (75,288 floats in `web/public/weights.bin`) |
 
 ## Results
 
