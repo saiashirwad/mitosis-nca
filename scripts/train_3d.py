@@ -158,6 +158,10 @@ class Train3DConfig:
     """Also save ckpt_step<N>/model.pt every N steps (0 = off)."""
     seed_inside: bool = False
     """Seed the embryo at the input point nearest the input centroid (train and val)."""
+    offshape_weight: float = 0.0
+    """C9b: weight of an extra hinge loss on the cell -> nearest-target distance (0 = off)."""
+    offshape_tau: float = 0.08
+    """Hinge threshold: cells within tau of a target point are free (~256-point spacing)."""
 
 
 def _shellify(pts1024: np.ndarray, n: int) -> np.ndarray:
@@ -232,6 +236,19 @@ def es_refine_dna_3d(
         grad = (adv.unsqueeze(1) * eps).mean(dim=0, keepdim=True) / cur_sigma
         dna = torch.clamp(dna + lr * cur_sigma * grad, -1.0, 1.0)
     return best_dna, best_loss
+
+
+def offshape_loss(
+    pos: torch.Tensor, alive: torch.Tensor, target: torch.Tensor, tau: float
+) -> torch.Tensor:
+    """Mean over living cells of relu(distance to nearest target point - tau).
+
+    Uses `alive` (not mass) like the stray term: it moves cells spatially without sending a
+    division-killing gradient into div_logit.
+    """
+    d = torch.cdist(pos, target).min(dim=2).values  # (B, N)
+    hinge = torch.relu(d - tau) * alive
+    return (hinge.sum(dim=1) / alive.sum(dim=1).clamp(min=1.0)).mean()
 
 
 def random_rotations(bsz: int, device) -> torch.Tensor:
@@ -567,7 +584,13 @@ def main() -> None:
             ot = sinkhorn_loss(pos1, alive1, mass1, target) + sinkhorn_loss(pos2, alive2, mass2, target)
         else:
             ot = 0.0
-        loss = cfg.ot_weight * ot + ch1 + ch2 + 0.40 * l_dna + 0.15 * (cnt1 + cnt2) + 0.05 * ov + cfg.saturation_weight * sat
+        if cfg.offshape_weight > 0:
+            off = offshape_loss(pos1, alive1, target, cfg.offshape_tau) + offshape_loss(
+                pos2, alive2, target, cfg.offshape_tau
+            )
+        else:
+            off = torch.zeros((), device=device)
+        loss = cfg.offshape_weight * off + cfg.ot_weight * ot + ch1 + ch2 + 0.40 * l_dna + 0.15 * (cnt1 + cnt2) + 0.05 * ov + cfg.saturation_weight * sat
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -601,7 +624,7 @@ def main() -> None:
             elapsed = time.perf_counter() - t0
             print(
                 f"  [3d] step {step:4d}/{cfg.steps} | {elapsed:5.1f}s | loss={loss.item():.4f} | "
-                f"dna={l_dna.item():.3f} ch1={ch1.item():.4f} ch2={ch2.item():.4f} | "
+                f"dna={l_dna.item():.3f} ch1={ch1.item():.4f} ch2={ch2.item():.4f} off={off.detach().item():.4f} | "
                 f"n1={alive1.sum(1).mean().item():.0f} (+{reg_births / cfg.batch_size:.0f} born)",
                 flush=True,
             )

@@ -79,6 +79,18 @@ class PointCloudField(nn.Module):
         return (self.radius - d) / self.width
 
 
+def adaptive_repel_r(points: torch.Tensor, c: float, lo: float, hi: float) -> float:
+    """Per-shape repulsion radius = c * mean nearest-neighbour distance of the input points, clamped.
+
+    Thin / small shapes have small point spacing (the 256 points share a small volume), so they get a
+    smaller radius; points is (M, D) or (1, M, D).
+    """
+    p = points.reshape(-1, points.shape[-1])
+    d = torch.cdist(p, p)
+    d.fill_diagonal_(float("inf"))
+    return float(min(max(c * float(d.min(dim=1).values.mean()), lo), hi))
+
+
 class MitosisNCA(nn.Module):
     """DNA-conditioned True Mitosis Neural Cellular Automaton in continuous 2D/3D space.
 

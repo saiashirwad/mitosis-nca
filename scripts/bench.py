@@ -32,6 +32,7 @@ from mitosis_nca.model import (
     MitosisNCA,
     PointCloudField,
     ShapeEncoder,
+    adaptive_repel_r,
     dna_field_loss,
     weighted_chamfer_loss,
 )
@@ -510,6 +511,13 @@ class RunOpts:
     seed_mode: str = "origin"
     """'origin' (default), 'centroid' (input point nearest the input centroid), 'maxfield'
     (grid point of max fitted-field logit) (B4)."""
+    adapt_c: float | None = None
+    """C9a adaptive spacing: repel_r = adapt_c * mean NN distance of the 256 input points, clamped
+    to [adapt_lo, adapt_hi] (None = off, fixed checkpoint repel_r)."""
+    adapt_lo: float = 0.06
+    adapt_hi: float = 0.14
+    adapt_fill: bool = False
+    """Also scale fill_sigma by the adapted repel_r / checkpoint repel_r."""
 
 
 def resolve_physics(models: Models, opts: RunOpts) -> tuple[MitosisNCA, int, int, float]:
@@ -570,6 +578,11 @@ def run_shape(
     if opts.nca_z != "fit":
         fz = torch.zeros_like(zf) if opts.nca_z == "zero" else train_pool_mean_z(models).to(dev)
         ffld = BoundField(fld, zf)
+    if opts.adapt_c is not None:
+        base_r = nca.repel_r
+        nca.repel_r = adaptive_repel_r(inp[0], opts.adapt_c, opts.adapt_lo, opts.adapt_hi)
+        if opts.adapt_fill:
+            nca.fill_sigma = nca.fill_sigma * nca.repel_r / base_r
     seed_pos = None
     if opts.seed_mode == "centroid":
         c = inp[0].mean(dim=0, keepdim=True)
@@ -602,6 +615,7 @@ def run_shape(
     out = cloud_metrics(pos[0][live], ref, shape.thr)
     out["legacy"] = _legacy(pos, alive, mass, inp)
     out["n_cells"] = int(live.sum())
+    out["repel_r"] = nca.repel_r
     cut = amputate_x(state)
     out["n_after_cut"] = int((cut[2][0] > 0.5).sum())
     rg = grow_loop(
@@ -779,6 +793,13 @@ class BenchConfig:
     pc_width: float = 0.05
     seed_mode: str = "origin"
     """Seed position: 'origin' (default), 'centroid', 'maxfield' (B4)."""
+    adapt_c: float | None = None
+    """C9a adaptive spacing: repel_r = adapt_c * mean NN dist of the input points (None = off)."""
+    adapt_lo: float = 0.06
+    adapt_hi: float = 0.14
+    """Clamp range of the adapted repel_r."""
+    adapt_fill: bool = False
+    """Also scale fill_sigma by adapted repel_r / checkpoint repel_r."""
     lr_chemo: float | None = None
     """Multi-scale chemotaxis strength (radii 0.3, 0.6); None = checkpoint's (default 0 = off)."""
     fill_attract: float | None = None
@@ -825,6 +846,10 @@ def main() -> None:
         pc_radius=cfg.pc_radius,
         pc_width=cfg.pc_width,
         seed_mode=cfg.seed_mode,
+        adapt_c=cfg.adapt_c,
+        adapt_lo=cfg.adapt_lo,
+        adapt_hi=cfg.adapt_hi,
+        adapt_fill=cfg.adapt_fill,
         lr_chemo=cfg.lr_chemo,
         fill_attract=cfg.fill_attract,
         fill_rho=cfg.fill_rho,

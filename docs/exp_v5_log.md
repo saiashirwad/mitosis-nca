@@ -820,3 +820,90 @@ fill_attract 1.5 / fill_k 128 / fill_rho 1.5 only if the twoblobs/letterE/bunny/
 regression; otherwise keep v4_ptsG fitted. No 1024 cells (no gain except twoblobs, ragged elsewhere), no death rule (no-op or harmful).
 vs v5_C1ctrl (1.543) the best 256 config is 1.227 (twoblobs-driven; 1.192 vs 1.245 without it). The bench is the test set and this was
 a ~25-config sweep over it, so the 3% non-twoblobs gain is optimistic.
+
+
+## C9a. Adaptive spacing, eval-only (branch exp/v5-c9-adaptive-spacing-and-offshape-loss)
+
+**What changed (no training).** `model.adaptive_repel_r(points, c, lo, hi)`; bench.py `--adapt-c C --adapt-lo --adapt-hi [--adapt-fill]`:
+per shape, repel_r = clamp(C * mean nearest-neighbour distance of the 256 INPUT points, lo, hi) (before the length_scale
+multiplier; sigma_near/sigma_far are perception kernels the NCA was trained with, so left alone; `--adapt-fill` also scales
+fill_sigma by repel_r/0.11). Calibration (scripts/calib_spacing.py): 200 procedural training-family shapes (seed 31337, not the
+bench). Training inputs are relaxed to min-dist 0.16 (median d_nn 0.0929 -> c 1.18) but the bench/browser inputs are iid volume
+points, so I calibrated on iid samples of the same families (relaxation switched off): median d_nn 0.0680 (5/95 pct
+0.056/0.084) -> **c = 1.618** gives 0.11 at the median training shape. Resulting radii on the bench inputs: bunny/teapot 0.144-0.146
+(surfaces, FPS points), starfish 0.112, torus 0.127, mug 0.133, helix 0.107, trefoil 0.091, plate_hole 0.084, twoblobs 0.081,
+letterE 0.067. Two clamps tried: "shrink" [0.06, 0.11] (only smaller than ptsG's 0.11), "two" [0.06, 0.14].
+Commands: `scripts/c9a_sweep.sh` (v4_ptsG, 3 seeds, MPS); P = `--field-mode points --pc-radius 0.095 --pc-width 0.05 --fill-attract 1.5 --fill-k 128 --fill-rho 1.5`.
+10 configs total (6 new, 4 refs from earlier entries).
+
+| config | norm all-10 | norm excl twoblobs | outside | regrow | bunny | teapot | starf | torus | helix | trefoil | mug | letterE | twoblobs | plate |
+| :-- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| v4_ptsG fitted (ref) | 1.528 | 1.230 | 0.276 | 0.0546 | 1.63 | 1.50 | 1.01 | 1.16 | 1.09 | 1.14 | 1.04 | 1.39 | 4.20 | 1.10 |
+| v5_C1ctrl (ref) | 1.543 | 1.245 | 0.284 | 0.0499 | 1.65 | 1.51 | 1.04 | 1.16 | 1.14 | 1.20 | 1.04 | 1.37 | 4.23 | 1.10 |
+| points+fill, fixed 0.11 (C8 best) | 1.227 | 1.192 | 0.266 | 0.0457 | 1.44 | 1.39 | 1.06 | 1.23 | 1.09 | 1.05 | 1.18 | 1.23 | 1.54 | 1.05 |
+| fitted + adapt shrink | 1.539 | 1.220 | 0.233 | 0.0543 | 1.63 | 1.50 | 1.01 | 1.16 | 1.09 | 1.16 | 1.04 | 1.33 | 4.41 | 1.06 |
+| fitted + adapt two-sided | 1.557 | 1.239 | 0.247 | 0.0547 | 1.71 | 1.62 | 1.01 | 1.14 | 1.09 | 1.16 | 1.03 | 1.33 | 4.41 | 1.06 |
+| points+fill + adapt shrink | 1.270 | 1.189 | 0.237 | 0.0471 | 1.44 | 1.39 | 1.06 | 1.23 | 1.08 | 1.08 | 1.18 | 1.18 | 2.00 | 1.06 |
+| points+fill + adapt two-sided | 1.278 | 1.198 | 0.248 | 0.0472 | 1.51 | 1.47 | 1.06 | 1.20 | 1.08 | 1.08 | 1.14 | 1.18 | 2.00 | 1.06 |
+| points+fill + adapt shrink + fill_sigma | 1.275 | 1.205 | 0.236 | 0.0498 | 1.44 | 1.39 | 1.06 | 1.23 | 1.09 | 1.08 | 1.18 | 1.29 | 1.91 | 1.08 |
+| points+fill + adapt two-sided + fill_sigma | 1.282 | 1.212 | 0.245 | 0.0498 | 1.51 | 1.47 | 1.06 | 1.20 | 1.09 | 1.08 | 1.14 | 1.29 | 1.91 | 1.08 |
+
+**Verdict C9a: hypothesis 1 not supported; nothing to ship.** The only consistent effect is that outside-fraction drops
+(0.266 -> 0.237 points+fill, 0.276 -> 0.233 fitted), but chamfer/floor does not follow: excl-twoblobs 1.192 -> 1.189 (points+fill) and
+1.230 -> 1.220 (fitted) are within noise of the fixed radius (fit-seed std ~0.01-0.03 on the per-shape ratios), twoblobs gets WORSE
+(1.54 -> 2.0; its smaller radius 0.081 stops the trickle into the second blob), trefoil worse (1.05 -> 1.08), torus/mug/bunny identical or
+slightly different, only letterE improves (1.23 -> 1.18, -4%; the one shape the hypothesis predicted). The two-sided clamp
+(bigger radius on bunny/teapot/mug/torus) is worse everywhere. Scaling fill_sigma with it is worse on letterE. So repel radius is not what strands cells.
+The rest of the sweep: the adaptive radius is cheap and harmless but pointless; not carried into the C9b training (kept fixed 0.11).
+
+
+## C9b. Fine-tune with an off-shape hinge loss (v4_ptsG init; Colab L4 x2 + local MPS control)
+
+**What changed.** train_3d.py: `--offshape-weight W` and `--offshape-tau` (default 0.08, about the 256-point spacing): extra loss
+W * mean over living cells of relu(distance to nearest target point - tau), on both the grow and regrow states (uses `alive`, like the
+stray term, so no division-killing gradient). The existing Chamfer already has c2t (1.35 x [0.7 mean + 0.3 worst-24], squared distances),
+so this adds a linear hinge on every cell. Training field = PointCloudField(target points, r 0.095, w 0.05) = bench points mode (that is
+what --point-field does; v4_ptsG was trained that way). Fixed repel_r 0.11 (C9a showed no gain from adaptive). Fill on (1.5 / 128 / 1.5).
+Same init, seed, data and schedule for all three runs (loss weights are the only difference):
+`python scripts/train_3d.py --init-from runs/v4_ptsG/model.pt --batch-size 12 --lr 1e-4 --t-grow 45 --t-regrow 24 --fire-rate 1.0 --max-births-train 12 --dna-noise 0.08 --enc-lr-factor 0.0 --deep-supervision --saturation-weight 0.05 --rotate-augment --surface-frac 0.25 --val-every 100 --repel-r 0.11 --chemotaxis 0.15 --point-field --ot-weight 1.0 --val-steps 90 --bench-seeds 0 --fill-k 128 --fill-rho 1.5 --fill-attract 1.5 --no-select-best --save-every 150 --steps 600 [--offshape-weight W] --run-name <run>`
+(the v5_C6ft recipe: bs 12, lr 1e-4 cosine, t_grow 45, fire 1.0, deep-sup, rotate, surface .25, OT 1.0, noise .08, --no-select-best, --save-every 150).
+- v5_C9b_lo: W = 3 (Colab L4, 1071 s). v5_C9b_hi: W = 15 (Colab L4, stopped at step ~450 by the kill rule). v5_C9b_ctrl: W = 0 (local MPS, 1055 s).
+Bench every checkpoint: `bench.py --ckpt runs/<run>/ckpt_step<N>/model.pt --seeds 3 --field-mode points --pc-radius 0.095 --pc-width 0.05`
+(fill read from the checkpoint). Kill rule (step 300 excl-twoblobs worse than the eval-only start, 1.192): hi 1.227 -> stopped; lo 1.187 -> kept;
+ctrl 1.201 would also trip it, but it is the control and was almost done, so it ran to the end. 12 checkpoint benches, 3 training runs, single seed each.
+
+### chamfer/floor, 3 fit seeds (fit std ~0.001-0.04 per shape; training-run variance is NOT in this and is ~0.01-0.02 on the means)
+| ckpt | all-10 | excl twoblobs | outside | regrow | bunny | teapot | starf | torus | helix | trefoil | mug | letterE | twoblobs | plate |
+| :-- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| v4_ptsG fitted (ref) | 1.528 | 1.230 | 0.276 | 0.0546 | 1.63 | 1.50 | 1.01 | 1.16 | 1.09 | 1.14 | 1.04 | 1.39 | 4.20 | 1.10 |
+| v4_ptsG points+fill eval-only (start) | 1.227 | 1.192 | 0.266 | 0.0457 | 1.44 | 1.39 | 1.06 | 1.23 | 1.09 | 1.05 | 1.18 | 1.23 | 1.54 | 1.05 |
+| v5_C9b_ctrl_s150 | 1.240 | 1.208 | 0.261 | 0.0460 | 1.44 | 1.41 | 1.09 | 1.25 | 1.09 | 1.09 | 1.20 | 1.25 | 1.53 | 1.06 |
+| v5_C9b_ctrl_s300 | 1.231 | 1.201 | 0.261 | 0.0455 | 1.46 | 1.40 | 1.10 | 1.25 | 1.09 | 1.06 | 1.18 | 1.23 | 1.50 | 1.03 |
+| v5_C9b_ctrl_s450 | 1.214 | 1.190 | 0.263 | 0.0452 | 1.43 | 1.39 | 1.09 | 1.23 | 1.11 | 1.05 | 1.18 | 1.22 | 1.42 | 1.02 |
+| v5_C9b_ctrl_s600 | 1.228 | 1.214 | 0.272 | 0.0457 | 1.45 | 1.38 | 1.11 | 1.25 | 1.12 | 1.08 | 1.15 | 1.30 | 1.36 | 1.07 |
+| v5_C9b_lo_s150 | 1.226 | 1.185 | 0.260 | 0.0458 | 1.43 | 1.37 | 1.04 | 1.25 | 1.09 | 1.04 | 1.16 | 1.23 | 1.59 | 1.05 |
+| v5_C9b_lo_s300 | 1.233 | 1.187 | 0.263 | 0.0463 | 1.44 | 1.40 | 1.07 | 1.24 | 1.09 | 1.03 | 1.16 | 1.22 | 1.65 | 1.04 |
+| v5_C9b_lo_s450 | 1.297 | 1.252 | 0.277 | 0.0488 | 1.52 | 1.50 | 1.12 | 1.30 | 1.18 | 1.10 | 1.24 | 1.25 | 1.70 | 1.08 |
+| v5_C9b_lo_s600 | 1.373 | 1.322 | 0.285 | 0.0511 | 1.67 | 1.62 | 1.19 | 1.35 | 1.25 | 1.12 | 1.30 | 1.29 | 1.84 | 1.11 |
+| v5_C9b_hi_s150 | 1.233 | 1.196 | 0.271 | 0.0461 | 1.41 | 1.39 | 1.07 | 1.24 | 1.09 | 1.07 | 1.16 | 1.24 | 1.57 | 1.07 |
+| v5_C9b_hi_s300 | 1.263 | 1.227 | 0.265 | 0.0469 | 1.51 | 1.49 | 1.07 | 1.26 | 1.11 | 1.07 | 1.20 | 1.27 | 1.59 | 1.06 |
+| v5_C9b_hi_s450 | 1.267 | 1.225 | 0.265 | 0.0473 | 1.50 | 1.51 | 1.10 | 1.26 | 1.10 | 1.05 | 1.19 | 1.27 | 1.65 | 1.05 |
+
+### Verdict C9b: no win; hypothesis 2 not supported.
+- Outside-fraction is NOT reduced by the extra loss (0.260-0.263 at steps 150-300, same as control 0.261-0.263 and eval-only 0.266; hi 0.265-0.271).
+  This is the headline for the hypothesis: even penalising every cell beyond 0.08 of the target directly, the off-shape fraction at 2x spacing does not move.
+- Low weight (3) at steps 150/300: excl-twoblobs 1.185 / 1.187 vs control 1.208 / 1.201 vs eval-only 1.192: a 0.015-0.02 edge over the control at those two steps,
+  which is the size of the checkpoint-to-checkpoint jitter (control alone moves 1.190-1.214 across steps), and twoblobs is worse (1.59-1.65 vs 1.50-1.53). By step 450/600 lo degrades badly
+  (1.252 / 1.322; teapot, torus, helix, bunny all +0.1 or more) while the control stays 1.19-1.21. So the loss makes late training unstable rather than better.
+- High weight (15): worse than control at every step (1.196 / 1.227 / 1.225); stopped.
+- The control itself does not improve on the eval-only start (1.192) at any step except noise-level 1.190 at step 450; so the whole fine-tune recipe is a no-op for this target, as in C6b.
+- Renders (docs/media/v5/c9_{torus,helix,letterE,mug,bunny,twoblobs}.png: reference | ptsG fitted | ptsG points+fill | C9b control step300 | C9b lo step300; torus/helix/letterE/mug LOOKED AT):
+  indistinguishable by eye among the three points+fill columns. Torus ring ragged with a hole that has no big stranded cluster in any column (outside 0.07-0.09), helix coils broken
+  into sparse patches (spills at the end of the strands, outside 0.11-0.15, lo slightly worse), letterE well formed (stem + bars; lo marginally cleaner, 0.0327 vs 0.0333 control: noise),
+  mug wall diffuse with scattered interior cells in all points+fill columns versus the cleaner fitted ptsG column (0.0548). The visual impression is spread-out sparse scatter at 256 cells,
+  not clumps: most "outside" cells are the ragged boundary within a few spacings, not detached clusters.
+
+### C9 recommendation
+Ship nothing from C9. Best single config remains the C8 one: v4_ptsG weights unchanged, points field (r 0.095, w 0.05) + fill 1.5/128/1.5, fixed repel_r 0.11
+(excl-twoblobs 1.192, all-10 1.227) or, if the torus/mug/starfish regression matters, keep v4_ptsG fitted (1.230 / 1.528). Adaptive spacing (C9a) and the off-shape loss (C9b)
+are both within noise of those and are left opt-in (default off). Total configs touched on the bench in C9: 6 adaptive-eval + 12 checkpoints. Colab sessions stopped.
