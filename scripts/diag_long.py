@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -18,12 +19,17 @@ import tyro
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR / "scripts"))
-from train_3d import es_refine_dna_3d  # noqa: E402
-
 import copy  # noqa: E402
 
+from train_3d import es_refine_dna_3d  # noqa: E402
+
 from mitosis_nca.model import (  # noqa: E402
-    DNAField, MitosisNCA, PointCloudField, ShapeEncoder, dna_field_loss, weighted_chamfer_loss,
+    DNAField,
+    MitosisNCA,
+    PointCloudField,
+    ShapeEncoder,
+    dna_field_loss,
+    weighted_chamfer_loss,
 )
 from mitosis_nca.shapes3d import sample_heldout_3d_shape, sample_procedural_3d_shape  # noqa: E402
 

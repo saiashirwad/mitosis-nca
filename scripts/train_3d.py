@@ -15,6 +15,7 @@ import tyro
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 import fit_cache  # noqa: E402
+from check_overlap import BenchGuard  # noqa: E402
 
 from mitosis_nca.model import (  # noqa: E402
     DNAField,
@@ -27,7 +28,6 @@ from mitosis_nca.model import (  # noqa: E402
     weighted_chamfer_loss,
 )
 from mitosis_nca.shapes3d import _fps_3d, sample_procedural_3d_shape  # noqa: E402
-from check_overlap import BenchGuard  # noqa: E402
 from mitosis_nca.shapes3d_broad import sample_broad_3d_shape  # noqa: E402
 
 try:  # noqa: E402
