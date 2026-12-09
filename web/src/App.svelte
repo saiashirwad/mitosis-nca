@@ -3,6 +3,7 @@
   import {
     loadBuiltin3D,
     makeCreature3D,
+    makeHelix3D,
     makeStarfish3D,
     makeTorus3D,
     parseUploaded3D,
@@ -11,7 +12,7 @@
   import { createMitosisSim3D, type MitosisSim3D, type MitosisTelemetry } from './lib/sim';
 
   type Tool = 'orbit' | 'chop';
-  type ShapeId = 'starfish' | 'bunny' | 'teapot' | 'torus' | 'creature';
+  type ShapeId = 'starfish' | 'bunny' | 'teapot' | 'torus' | 'creature' | 'helix';
 
   let canvas: HTMLCanvasElement;
   let fileInput: HTMLInputElement;
@@ -91,6 +92,7 @@
       else if (id === 'teapot') s = await loadBuiltin3D('teapot');
       else if (id === 'torus') s = makeTorus3D();
       else if (id === 'creature') s = makeCreature3D();
+      else if (id === 'helix') s = makeHelix3D();
       else s = makeStarfish3D();
       activeShape = id;
       await sim.loadShapeAndTune(s, 600);
@@ -255,6 +257,7 @@
     <div class="row">
       <button class:active={activeShape === 'torus'} onclick={() => selectShape('torus')}>Torus</button>
       <button class:active={activeShape === 'creature'} onclick={() => selectShape('creature')}>Creature</button>
+      <button class:active={activeShape === 'helix'} onclick={() => selectShape('helix')}>Helix</button>
     </div>
     <button class="import-btn" onclick={() => fileInput.click()}>
       + Drop / Import .glb · .obj · .ply

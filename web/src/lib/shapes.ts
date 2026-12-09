@@ -163,6 +163,29 @@ export function makeCreature3D(): TargetShape3D {
   );
 }
 
+/** Coiled spring: a topology none of the procedural training families produce (held-out demo). */
+export function makeHelix3D(): TargetShape3D {
+  const curve: number[] = [];
+  const turns = 2.5;
+  for (let i = 0; i <= 300; i++) {
+    const t = (i / 300) * turns * 2 * Math.PI;
+    curve.push(0.5 * Math.cos(t), -0.7 + (1.4 * i) / 300, 0.5 * Math.sin(t));
+  }
+  return sampleProcedural(
+    (x, y, z) => {
+      for (let i = 0; i < curve.length; i += 3) {
+        const dx = x - curve[i];
+        const dy = y - curve[i + 1];
+        const dz = z - curve[i + 2];
+        if (dx * dx + dy * dy + dz * dz < 0.12 * 0.12) return true;
+      }
+      return false;
+    },
+    '3D Helix (unseen)',
+    41,
+  );
+}
+
 export async function loadBuiltin3D(name: 'bunny' | 'teapot'): Promise<TargetShape3D> {
   const res = await fetch(`/shapes/${name}.bin`);
   if (!res.ok) throw new Error(`Failed to load /shapes/${name}.bin`);
