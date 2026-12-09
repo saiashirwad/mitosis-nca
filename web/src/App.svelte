@@ -228,8 +228,8 @@
 <header class="masthead">
   <h1>Mitosis NCA · 3D</h1>
   <p>
-    1 seed cell divides into 256 in empty 3D space. Drop any <b>.glb / .obj / .ply</b> to fine-tune
-    its genome (DNA + field weights) live in TypeGPU · <b>Shift + drag</b> to amputate limbs.
+    1 seed cell divides into 256 in empty 3D space. Drop any <b>.glb / .obj / .ply</b> and it
+    grows into that shape, live in TypeGPU · <b>Shift + drag</b> to amputate limbs.
   </p>
 
   <div class="readout">
@@ -328,7 +328,7 @@
 </footer>
 
 {#if dropActive}
-  <div class="drop-zone">Drop .glb, .obj, or .ply to fine-tune a 3D genome in TypeGPU</div>
+  <div class="drop-zone">Drop .glb, .obj, or .ply to grow it in 3D (TypeGPU)</div>
 {/if}
 
 {#if error}

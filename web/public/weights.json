@@ -33,5 +33,13 @@
     "nca.cell_mlp.2.bias": 70129,
     "nca.cell_mlp.4.weight": 70257,
     "nca.cell_mlp.4.bias": 75249
-  }
+  },
+  "fill_attract": 1.5,
+  "fill_k": 128,
+  "fill_rho": 1.5,
+  "fill_sigma": 0.12,
+  "fill_gate": 0.0,
+  "field_mode": "points",
+  "pc_radius": 0.095,
+  "pc_width": 0.05
 }
