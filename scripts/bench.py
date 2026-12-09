@@ -265,6 +265,11 @@ def load_models(ckpt: Path, device: torch.device) -> Models:
     nca.load_state_dict(raw["nca"])
     for x in (enc, dfd, nca):
         x.to(device).eval()
+    for k in ("lr_chemo", "fill_attract", "fill_rho", "fill_k", "fill_gate"):  # opt-in long-range terms (default off)
+        if m.get(k) is not None:
+            setattr(nca, k, float(m[k]))
+    if m.get("fill_k") is not None:
+        nca.fill_k = int(m["fill_k"])
     meta = {k: m.get(k) for k in ("sigma_near", "sigma_far", "repel_r", "chemotaxis")}
     return Models(enc, dfd, nca, meta)
 
@@ -467,6 +472,16 @@ class RunOpts:
     The field always uses the fitted z (ablation B2)."""
     z_init: str = "enc"
     """Start of the genome fit: 'enc' = encoder z (default) or 'mean' = mean pool z (B3)."""
+    lr_chemo: float | None = None
+    """Override MitosisNCA.lr_chemo (None = checkpoint's, default 0)."""
+    fill_attract: float | None = None
+    """Override MitosisNCA.fill_attract (attraction to under-filled tissue; None = checkpoint's)."""
+    fill_rho: float | None = None
+    """Override MitosisNCA.fill_rho (cell density that counts as filled)."""
+    fill_k: int | None = None
+    """Override MitosisNCA.fill_k (random probe points per step)."""
+    fill_gate: float | None = None
+    """Override MitosisNCA.fill_gate (1 = scale the pull by 1 - own field occupancy)."""
     seed_mode: str = "origin"
     """'origin' (default), 'centroid' (input point nearest the input centroid), 'maxfield'
     (grid point of max fitted-field logit) (B4)."""
@@ -506,6 +521,9 @@ def run_shape(
     else:
         fld, zf = models.dfd, z0
     nca, fz, ffld = models.nca, zf, fld
+    for k in ("lr_chemo", "fill_attract", "fill_rho", "fill_k", "fill_gate"):
+        if getattr(opts, k) is not None:
+            setattr(nca, k, getattr(opts, k))
     if opts.nca_z != "fit":
         fz = torch.zeros_like(zf) if opts.nca_z == "zero" else train_pool_mean_z(models).to(dev)
         ffld = BoundField(fld, zf)
@@ -708,6 +726,16 @@ class BenchConfig:
     """Genome-fit start: 'enc' (default) or 'mean' pool z (B3)."""
     seed_mode: str = "origin"
     """Seed position: 'origin' (default), 'centroid', 'maxfield' (B4)."""
+    lr_chemo: float | None = None
+    """Multi-scale chemotaxis strength (radii 0.3, 0.6); None = checkpoint's (default 0 = off)."""
+    fill_attract: float | None = None
+    """Attraction to under-filled tissue strength; None = checkpoint's (default 0 = off)."""
+    fill_rho: float | None = None
+    """Cell density counted as filled for fill_attract (model default 3.0)."""
+    fill_k: int | None = None
+    """Random probe points per step for fill_attract (model default 32)."""
+    fill_gate: float | None = None
+    """1 = scale the fill pull by (1 - own field occupancy) (model default 0)."""
     shapes: list[str] | None = None
     """Subset of shapes (default all 10)."""
     out: Path | None = None
@@ -726,6 +754,11 @@ def main() -> None:
         nca_z=cfg.nca_z,
         z_init=cfg.z_init,
         seed_mode=cfg.seed_mode,
+        lr_chemo=cfg.lr_chemo,
+        fill_attract=cfg.fill_attract,
+        fill_rho=cfg.fill_rho,
+        fill_k=cfg.fill_k,
+        fill_gate=cfg.fill_gate,
     )
     print(f"bench {BENCH_VERSION} ckpt={cfg.ckpt} device={dev} physics={models.meta}", flush=True)
     res = run_bench(models, cfg.seeds, opts, names=cfg.shapes)

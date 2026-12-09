@@ -100,6 +100,12 @@ class Train3DConfig:
     """Steric repulsion radius (stored in checkpoint)."""
     chemotaxis: float = 0.0
     """Cells drift up the DNAField occupancy gradient by this much per step (stored in checkpoint)."""
+    lr_chemo: float = 0.0
+    """Opt-in multi-scale chemotaxis strength (probe radii 0.3, 0.6); stored in checkpoint."""
+    fill_attract: float = 0.0
+    """Opt-in attraction to under-filled tissue strength; stored in checkpoint."""
+    fill_rho: float = 3.0
+    """Cell density counted as filled for fill_attract."""
     point_field: bool = False
     """Cells read occupancy from the target points directly (PointCloudField) instead of DNAField+ES."""
     ot_weight: float = 0.0
@@ -282,6 +288,9 @@ def main() -> None:
         sigma_far=cfg.sigma_far,
         repel_r=cfg.repel_r,
         chemotaxis=cfg.chemotaxis,
+        lr_chemo=cfg.lr_chemo,
+        fill_attract=cfg.fill_attract,
+        fill_rho=cfg.fill_rho,
     ).to(device)
 
     if cfg.init_from is not None:

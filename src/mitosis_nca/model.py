@@ -98,6 +98,13 @@ class MitosisNCA(nn.Module):
         sigma_far: float = 0.45,
         repel_r: float = 0.105,
         chemotaxis: float = 0.0,
+        lr_chemo: float = 0.0,
+        lr_radii: tuple[float, ...] = (0.3, 0.6),
+        fill_attract: float = 0.0,
+        fill_k: int = 32,
+        fill_rho: float = 3.0,
+        fill_sigma: float = 0.12,
+        fill_gate: float = 0.0,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -109,6 +116,20 @@ class MitosisNCA(nn.Module):
         # Fixed physics prior: cells drift up the DNAField occupancy gradient (from the stencil),
         # so the grown shape follows the field that browser ES optimizes.
         self.chemotaxis = chemotaxis
+        # Opt-in long-range attraction (default off; see docs/exp_v5_log.md C6):
+        # (a) lr_chemo: multi-scale chemotaxis, same stencil as above at larger probe radii lr_radii
+        #     (6 extra field evals per cell per radius);
+        # (b) fill_attract: pull toward under-filled tissue. Each step fill_k uniform random points
+        #     in [-1, 1]^D get weight relu(field occupancy - cell density / fill_rho); every cell
+        #     drifts by fill_attract * mean_k(weight_k * unit direction to point k).
+        self.lr_chemo = lr_chemo
+        self.lr_radii = tuple(lr_radii)
+        self.fill_attract = fill_attract
+        self.fill_k = fill_k
+        self.fill_rho = fill_rho
+        self.fill_sigma = fill_sigma
+        # fill_gate 1: scale the pull by (1 - own field occupancy), so cells inside tissue stay put
+        self.fill_gate = fill_gate
 
         # [h, mean_near, mean_far, grad_near, grad_far, log1p(dens), local_coord, dna_stencil, dna]
         stencil_dim = 1 + 2 * dim
@@ -157,6 +178,25 @@ class MitosisNCA(nn.Module):
             pos[:, 0] = sp
             h[:, 0, : self.dim] = sp
         return pos, h, alive, mass
+
+    def _fill_pull(
+        self,
+        pos: torch.Tensor,
+        local_coord: torch.Tensor,
+        alive: torch.Tensor,
+        dna: torch.Tensor,
+        dna_field: DNAField,
+    ) -> torch.Tensor:
+        """Mean unit direction to random under-filled field points (B, N, D); see __init__."""
+        bsz, _, dim = pos.shape
+        pts = torch.empty((bsz, self.fill_k, dim), device=pos.device).uniform_(-1.0, 1.0)
+        occ = torch.sigmoid(dna_field(pts, dna))  # (B, K)
+        d = pts.unsqueeze(1) - pos.unsqueeze(2)  # (B, N, K, D), pos -> point
+        d2 = (d * d).sum(dim=-1)  # (B, N, K)
+        dens = (torch.exp(-d2 / (2.0 * self.fill_sigma**2)) * alive.unsqueeze(-1)).sum(dim=1)
+        weight = F.relu(occ - (dens / self.fill_rho).clamp(max=1.0))  # (B, K)
+        unit = d / (d2.sqrt().unsqueeze(-1) + 1e-3)
+        return (weight.unsqueeze(1).unsqueeze(-1) * unit).sum(dim=2) / self.fill_k
 
     def step(
         self,
@@ -261,7 +301,25 @@ class MitosisNCA(nn.Module):
         chemo = torch.stack(
             [dna_stencil[..., 1 + 2 * a] - dna_stencil[..., 2 + 2 * a] for a in range(dim)], dim=-1
         ) * (1.0 - dna_stencil[..., :1])
-        step_disp = (dpos * upd_mask + 0.28 * f_rep + self.chemotaxis * chemo + soft_wall) * alive_col
+        long_range = torch.zeros_like(chemo)
+        if self.lr_chemo > 0.0:
+            for rad in self.lr_radii:
+                for axis in range(dim):
+                    offset = torch.zeros_like(local_coord)
+                    offset[..., axis] = rad
+                    d_ax = torch.sigmoid(dna_field(local_coord + offset, dna)) - torch.sigmoid(
+                        dna_field(local_coord - offset, dna)
+                    )
+                    long_range[..., axis] += d_ax * (1.0 - dna_stencil[..., 0])
+            long_range = self.lr_chemo * long_range
+        if self.fill_attract > 0.0:
+            pull = self._fill_pull(pos, local_coord, alive, dna, dna_field)
+            if self.fill_gate > 0.0:
+                pull = pull * (1.0 - self.fill_gate * dna_stencil[..., :1])
+            long_range = long_range + self.fill_attract * pull
+        step_disp = (
+            dpos * upd_mask + 0.28 * f_rep + self.chemotaxis * chemo + long_range + soft_wall
+        ) * alive_col
         pos_next = (pos + step_disp) * alive_col
 
         # Update chemistry: channels [0..dim) track local relative Hox coord; [dim..C) are free

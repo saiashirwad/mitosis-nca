@@ -303,3 +303,58 @@ with half fitted fields, not 800; (2) one training run each; (3) val is 12 shape
 chamfer, a noisy selector. A cleaner retest would save the last-step ckpt, or select by bench-style metric,
 and use several training seeds. Not worth more compute until the real headroom items (twoblobs coverage, volume vs
 surface) are attacked, since neither fitted nor oracle fields fix them.
+
+## C6. Long-range attraction (eval-only on v4_ptsG), branch exp/v5-c6-long-range-chemotaxis
+
+**What changed:** src/mitosis_nca/model.py, two opt-in terms (default 0 = off, identical numerics; stored in
+checkpoint config via train_3d.py flags --lr-chemo/--fill-attract/--fill-rho, bench.py reads them):
+- (a) `lr_chemo`: multi-scale chemotaxis, same (f(+R)-f(-R))*(1-f0) stencil at R = 0.3, 0.6 (12 extra field evals/cell).
+- (b) `fill_attract`: each step sample `fill_k` uniform points in [-1,1]^3, weight_k = relu(field occupancy_k - min(1,
+  cell density_k / fill_rho)) (density = sum of Gaussians, sigma 0.12, over living cells), every cell drifts by
+  fill_attract * mean_k(weight_k * unit vector to point k). Optional `fill_gate` scales by (1 - own occupancy).
+bench.py flags: --lr-chemo --fill-attract --fill-rho --fill-k --fill-gate (applied at inference; recorded in opts).
+No training, no Colab used. Checkpoint runs/v4_ptsG/model.pt, bench 3 seeds, MPS, files runs/bench/v5_C6_*.json.
+Base reproduces the v4_ptsG baseline exactly (1.528).
+
+Commands: `.venv/bin/python scripts/bench.py --seeds 3 [--lr-chemo X | --fill-attract X --fill-rho R --fill-k K] --out runs/bench/v5_C6_<cfg>.json`
+
+### chamfer/floor per shape (3 seeds; fill rows use K=128 except f02/f05/f15 with K=32)
+| cfg | mean | outside | regrow | bunny | teapot | starfish | torus | helix | trefoil | mug | letterE | twoblobs | plate_hole |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| base (v4_ptsG) | 1.528 | 0.276 | 0.0546 | 1.63 | 1.50 | 1.01 | 1.16 | 1.09 | 1.14 | 1.04 | 1.39 | 4.20 | 1.10 |
+| (a) lr_chemo 0.05 | 1.581 | 0.279 | 0.0562 | 1.68 | 1.55 | 1.02 | 1.20 | 1.11 | 1.26 | 1.11 | 1.45 | 4.32 | 1.12 |
+| (a) lr_chemo 0.15 | 1.654 | 0.299 | 0.0620 | 1.82 | 1.70 | 1.04 | 1.27 | 1.53 | 1.64 | 1.32 | 1.51 | 3.54 | 1.17 |
+| (a) lr_chemo 0.40 | 2.084 | 0.322 | 0.0755 | 2.36 | 2.08 | 1.11 | 1.49 | 2.19 | 2.84 | 1.76 | 1.58 | 4.14 | 1.29 |
+| (b) K32 s0.02 | 1.531 | 0.280 | 0.0547 | 1.63 | 1.51 | 1.01 | 1.16 | 1.10 | 1.14 | 1.04 | 1.41 | 4.21 | 1.10 |
+| (b) K32 s0.05 | 1.529 | 0.278 | 0.0546 | 1.62 | 1.51 | 1.01 | 1.16 | 1.10 | 1.15 | 1.04 | 1.41 | 4.18 | 1.11 |
+| (b) K32 s0.15 | 1.521 | 0.283 | 0.0547 | 1.62 | 1.50 | 1.01 | 1.16 | 1.12 | 1.15 | 1.04 | 1.41 | 4.09 | 1.09 |
+| (b) K128 s1 rho3 | 1.403 | 0.292 | 0.0544 | 1.62 | 1.51 | 1.00 | 1.18 | 1.08 | 1.15 | 1.10 | 1.43 | 2.84 | 1.11 |
+| (b) K128 s1.5 rho3 | 1.315 | 0.291 | 0.0494 | 1.63 | 1.50 | 1.01 | 1.21 | 1.10 | 1.16 | 1.10 | 1.42 | 1.91 | 1.11 |
+| **(b) K128 s1.5 rho1.5** | **1.309** | 0.293 | 0.0499 | 1.63 | 1.50 | 1.01 | 1.16 | 1.08 | 1.16 | 1.08 | 1.41 | 1.96 | 1.10 |
+| (b) K128 s3 rho1.5 | 1.274 | 0.290 | 0.0463 | 1.61 | 1.51 | 1.01 | 1.18 | 1.09 | 1.17 | 1.15 | 1.40 | 1.50 | 1.11 |
+| (b) K128 s3 rho0.75 | 1.278 | 0.286 | 0.0464 | 1.63 | 1.51 | 1.02 | 1.19 | 1.07 | 1.16 | 1.17 | 1.40 | 1.53 | 1.11 |
+
+(Config names in the json files: v5_C6_{base,lr05,lr15,lr40,f02,f05,f15}, v5_C6_fk128_{s1_r3,s1.5_r3,s1.5_r1.5,s3_r1.5,s3_r0.75}.)
+Per-shape seed std is ~0.0005-0.001 chamfer (0.02-0.03 in x-floor units); twoblobs under fill has a large std
+(0.003-0.01 chamfer, up to 0.024 over 8 seeds) because only a handful of cells reach blob 2. Floors/others in earlier tables.
+Gate variant (fill_gate 1, s3/s6 rho1.5, 2 seeds, 5 shapes): no better; mug 1.10-1.15, twoblobs 3.91 at s3, 1.56 at s6.
+8-seed recheck of the recommended config (mug/trefoil/torus/twoblobs/helix), base -> fill K128 s1.5 rho1.5:
+mug 0.0548+-0.0010 -> 0.0571+-0.0013 (+4%, ~2 sigma, small but real), trefoil 0.0425 -> 0.0433 (+0.0008, ~1 sigma, noise),
+torus 0.0617 -> 0.0628 (+-0.0027, noise), helix 0.0451 -> 0.0450, twoblobs 0.1344+-0.0041 -> 0.0678+-0.0240 (4.26x -> 2.15x).
+
+Render: docs/media/v5/twoblobs_fill_attract.png (seed 0: base 0.127 / fill s1.5 0.058 / fill s3 0.044). The gain is only a
+handful of cells (2-8 of 256) that reach the second blob, enough to cut the target->cell (r2c 0.225 -> 0.07-0.09) term;
+the blob stays mostly empty and the first blob is slightly shifted toward it.
+
+**Verdict:** (a) multi-scale chemotaxis **fails**: every shape gets worse (lr 0.05: +3.5% mean; 0.15 / 0.4 much worse),
+twoblobs barely moves (the extra probes also pull cells off the shapes). (b) attraction to under-filled tissue **works as
+an eval-only change**: mean chamfer/floor 1.528 -> 1.31 (s1.5, rho 1.5), 1.27 at s3 (twoblobs 4.2x -> 1.5-2.0x),
+bunny/teapot/starfish/helix/plate_hole/letterE unchanged within noise, regrow mean 0.0546 -> 0.0499 (0.0463 at s3), outside
+fraction +0.017. Costs: mug +4% at s1.5 (+10-13% at s3), torus/trefoil +~1-3%, so s3 breaks "no shape hurt"; recommended
+config K128 s1.5 rho1.5 hurts only mug by ~2 sigma. K=32 does nothing (too few points land in blob 2: the second blob is ~2.6% of the box).
+Not tried: fine-tune with the term on (no config was "close"; the eval-only mean already moved 14%, and a fine-tune might also
+remove the mug regression, worth one Colab run next). Control v5_C1ctrl exists (1.54), same as v4_ptsG within noise.
+**Browser cost:** (a) 12 more DNAField MLP evals per cell per step (3x the 7 existing stencil evals), a drop-in to sim.ts;
+(b) K=128 field evals per step (shared by all cells: about as costly as 18 cells' stencils) plus a K x N density pass
+(a reduction over cells: separate compute pass writing K weights) and N x K read in the cell pass, plus a per-step PRNG for the
+points; cheap in total but needs a new WGSL pass and a cell-count-independent random source; also nondeterministic unless seeded.
