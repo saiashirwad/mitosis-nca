@@ -242,3 +242,79 @@ v4_ptsG mean chamfer all: CUDA 0.0553 vs MPS 0.0544 (readme4 0.0494 vs 0.0487; o
 Per-shape seed std is ~0.0005-0.004, so the ~0.001 device gap is ~1-2 sigma on the mean: roughly equal, but chaotic rollouts are not
 bit-identical across devices, so only compare numbers measured on the same device. Fetch path (runs/<RUN>/ + log) verified end to end.
 Session mnca-probe stopped; `colab sessions` shows none.
+
+
+## C3. Broader, on-the-fly training data (v5_C3*) — NEGATIVE: all variants worse than v4_ptsG
+
+**What changed.** New `src/mitosis_nca/shapes3d_broad.py`: 5 generic randomised families, numpy only, ~5-10 ms/shape
+(multi: 2-4 DISCONNECTED spheres/ellipsoids/boxes/capsules with random gaps 0.08-0.45; slab: thin plate or disc with
+0-3 random holes, 0-2 edge notches, optional bend, random pose; shell: hollow primitive with random wall and opening;
+tube: radius 0.07-0.15 along a Catmull-Rom spline through 4-6 iid-uniform control points, optional branch;
+csg: union of 2-4 primitives minus 1-2). Volume targets or boundary-band (surface) targets (FPS of inside points that
+have an outside neighbour within 0.035). train_3d.py flags (defaults reproduce old behaviour, same RNG stream):
+`--broad-frac`, `--online-data` (fresh batch every step, background thread, own RNG), `--n-val-broad` (extra 12 broad
+val shapes, own stream; half surface), `--bench-guard`, `--no-select-best`. `--surface-frac` now also applies to broad shapes.
+Gen cost: 0.9 s per batch of 12 on the Colab VM CPU (0.3 s locally), fully hidden behind the 1.9 s/step (wait total 0.06 s / 800 steps).
+
+**Why the bench stays honest.** No bench shape or generator is hand-coded: tubes use iid control points (no helix / knot),
+plates use random rectangles/discs (no letter E, no fixed hole), multi uses random primitives and gaps (not the fixed
+two spheres), shells have no handle. But "random family" is not the same as "no near-duplicate" (a generic multi-blob CAN
+land on two spheres; a plate on a plate with a hole), so I measured it: `scripts/check_overlap.py` = PCA-aligned chamfer
+(best of 8 sign flips) between each bench input and 1500 samples per family, in units of the bench shape's own noise
+floor (distance to a fresh 256-pt redraw of itself). Nearest sample / floor, before any guard: plate_hole vs slab 1.03,
+twoblobs vs multi 0.93, mug vs shell 0.82, torus vs OLD family 0.92 (pre-existing; family 2 contains full tori), helix vs
+shell 0.94-1.12 (noisy), others 1.1-2.5. So yes, near-duplicates of twoblobs / plate_hole / mug are reachable. Fix:
+`BenchGuard` (training-time rejection of any broad shape within 1.15x floor of ANY bench shape; rejected 20% of broad
+draws in the runs: 1488/7303; per family: shell 55%, csg 31%, slab 9%, multi 7%, tube 0.3%). Old 5 families are NOT
+guarded (keeps the control comparable; 9.7% of them are within 1.15x of some bench shape, e.g. torus, a pre-existing
+leak that also holds for v4_ptsG). Caveat: this is a chamfer-proximity check, not a proof; a model could still learn
+"thin plate with a hole" as a concept, which is the intended generalisation.
+
+**Runs (Colab L4, 800 steps, from runs/v4_ptsG/model.pt, ~25 min each, seed 42).** Flags = v4_ptsG config (batch 12, t-grow 45,
+lr 1e-4, fire-rate 1, max-births-train 12, dna-noise .08, enc-lr-factor 0, deep-supervision, saturation .05, rotate, val-every 100,
+repel .11, chemotaxis .15, point-field, ot 1.0) plus the data flags below; `scripts/colab_job.sh start -s mnca-c3a -r <run> -i runs/v4_ptsG/model.pt -- python scripts/train_3d.py --run-name <run> --steps 800 <flags>`:
+- v5_C3: `--broad-frac 0.6 --surface-frac 0.35 --online-data --n-val-broad 12 --bench-guard 1.15`; val-selected checkpoint.
+- v5_C3last: same, `--no-select-best` (final step).
+- v5_C3lowbroad: broad-frac 0.25, surface-frac 0.25 (ptsG value), last step. v5_C3lowlr: as C3last with lr 3e-5, last step.
+- Planned v5_C3long (2000 steps, T4 session) was lost: the Colab runtime vanished after ~35 min (colab pruned it). Not rerun,
+  since val/bench get WORSE with steps here (below).
+Bench: `.venv/bin/python scripts/bench.py --ckpt runs/<run>/model.pt --seeds 3 --out runs/bench/<run>.json` locally on MPS.
+(The end-of-training bench inside train_3d.py with --point-field uses the oracle PointCloudField, not the fit pipeline, so
+its numbers, e.g. C3 twoblobs 2.2x, are not comparable to these.) Val-selection: the val set now includes 12 broad shapes, and the
+saved C3 checkpoint is the step-100 state (val 0.0456 vs init 0.0460; later val 0.0525, 0.067, ... 0.0925), i.e. nearly the init.
+
+chamfer / floor (mean ± std over 3 fit seeds; std is fit noise only, one training run each):
+| shape | v4_ptsG | v5_C1ctrl | C3 (val-sel) | C3last | C3lowbroad | C3lowlr |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|
+| bunny | 1.63 ± 0.02 | 1.65 ± 0.03 | 1.72 ± 0.02 | 2.18 ± 0.03 | 1.75 ± 0.04 | 1.89 ± 0.07 |
+| teapot | 1.50 ± 0.01 | 1.51 ± 0.04 | 1.60 ± 0.03 | 2.21 ± 0.04 | 1.63 ± 0.02 | 1.75 ± 0.01 |
+| starfish3d | 1.01 ± 0.01 | 1.04 ± 0.00 | 1.02 ± 0.00 | 1.19 ± 0.01 | 1.08 ± 0.01 | 1.09 ± 0.01 |
+| torus | 1.16 ± 0.01 | 1.16 ± 0.02 | 1.17 ± 0.00 | 1.36 ± 0.04 | 1.28 ± 0.01 | 1.30 ± 0.02 |
+| helix | 1.09 ± 0.01 | 1.14 ± 0.03 | 1.15 ± 0.02 | 1.73 ± 0.15 | 1.11 ± 0.01 | 1.30 ± 0.05 |
+| trefoil | 1.14 ± 0.01 | 1.20 ± 0.03 | 1.18 ± 0.00 | 1.53 ± 0.01 | 1.21 ± 0.02 | 1.29 ± 0.02 |
+| mug | 1.04 ± 0.01 | 1.04 ± 0.00 | 1.09 ± 0.05 | 1.26 ± 0.05 | 1.12 ± 0.02 | 1.15 ± 0.03 |
+| letterE | 1.39 ± 0.02 | 1.37 ± 0.04 | 1.42 ± 0.01 | 1.59 ± 0.02 | 1.65 ± 0.02 | 1.56 ± 0.05 |
+| twoblobs | 4.20 ± 0.13 | 4.23 ± 0.04 | 4.26 ± 0.12 | 3.79 ± 0.05 | 4.38 ± 0.03 | 4.24 ± 0.18 |
+| plate_hole | 1.10 ± 0.02 | 1.10 ± 0.02 | 1.12 ± 0.02 | 1.45 ± 0.01 | 1.35 ± 0.02 | 1.29 ± 0.02 |
+| **mean all** | 1.528 ± 0.019 | 1.543 ± 0.003 | 1.573 ± 0.016 | 1.829 ± 0.014 | 1.657 ± 0.004 | 1.686 ± 0.009 |
+
+| (mean over 10 shapes) | v4_ptsG | v5_C1ctrl | C3 | C3last | C3lowbroad | C3lowlr |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|
+| chamfer | 0.0544 | 0.0550 | 0.0559 | 0.0654 | 0.0588 | 0.0601 |
+| outside fraction | 0.276 | 0.284 | 0.290 | 0.336 | 0.282 | 0.315 |
+| regrow chamfer | 0.0546 | 0.0499 | 0.0564 | 0.0670 | 0.0588 | 0.0606 |
+
+**Verdict: negative.** Broader data does not help the shipped-pipeline bench; every variant is at best level with v4_ptsG
+and the more it trains on it the worse it gets (mean 1.53 -> 1.57 (near-init) -> 1.66-1.69 (low broad / low lr) -> 1.83).
+- The one targeted gain: twoblobs 4.20 -> 3.79 only for C3last (outside rises 0.22 -> 0.42, i.e. more cells off-shape), and not
+  in the gentler runs (4.2-4.4). Controls (ptsG 4.20, ctrl 4.23) are within 0.04, so 3.79 is real vs fit noise but costs +0.3 elsewhere.
+- bunny/teapot (surface) did NOT improve with a larger surface fraction (1.63 -> 1.72/2.18 for C3/C3last); letterE and
+  plate_hole (thin plates, the target of the slab family) got worse (1.39 -> 1.42-1.65; 1.10 -> 1.12-1.45).
+- C3 (val-selected, ~init) differs from v4_ptsG by +0.045 mean chamfer/floor: about 2-3x the seed noise (0.02) but only 1
+  training run each, and the plain control is +0.015, so call C3 "no gain, maybe slightly worse".
+- Likely cause (hypothesis, not tested): training uses the oracle PointCloudField, so thin plates and disconnected blobs are
+  "solved" by field following in training, while the browser pipeline sees a fitted DNAField that is blurry exactly there
+  (see B3: fit0/fit100 fields are the failure). Broader data under the same train/test field mismatch mostly adds noise
+  (training loss ch1 rises 0.03 -> 0.07-0.08 on the broad mix vs 0.025-0.045 for the control). C1 (train on fitted fields) is the
+  prerequisite; retry broad data on top of C1.
+- Infra works and is reusable: online generation is free (hidden), `--bench-guard` and `scripts/check_overlap.py` can stay.
