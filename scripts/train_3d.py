@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -25,6 +26,8 @@ from mitosis_nca.model import (  # noqa: E402
     weighted_chamfer_loss,
 )
 from mitosis_nca.shapes3d import _fps_3d, sample_procedural_3d_shape  # noqa: E402
+from check_overlap import BenchGuard  # noqa: E402
+from mitosis_nca.shapes3d_broad import sample_broad_3d_shape  # noqa: E402
 
 try:  # noqa: E402
     import trackio
@@ -121,6 +124,17 @@ class Train3DConfig:
     """Cache name -> runs/cache/<name>.pt (default: derived from init_from, fit_pool, seed)."""
     fit_val: bool = False
     """Validate with the fitted-field pipeline (fit_steps fit per val shape) instead of ES/points."""
+    broad_frac: float = 0.0
+    """Fraction of shapes from the broad families (shapes3d_broad.py). 0 = old 5 families only."""
+    online_data: bool = False
+    """Fresh shapes every step (background thread) instead of sampling the fixed pool."""
+    bench_guard: float = 0.0
+    """If > 0, reject broad-family shapes within this many noise floors of any bench test shape
+    (scripts/check_overlap.py BenchGuard). 0 = off."""
+    select_best: bool = True
+    """Save the best-validation checkpoint (incl. the initial weights); off = save the last step."""
+    n_val_broad: int = 0
+    """Extra validation shapes from the broad families (half surface), own RNG stream."""
 
 
 def _shellify(pts1024: np.ndarray, n: int) -> np.ndarray:
@@ -134,14 +148,35 @@ def _shellify(pts1024: np.ndarray, n: int) -> np.ndarray:
     return _fps_3d(pts1024[keep], n).astype(np.float32)
 
 
-def build_pool_3d(pool_size: int, n_pts: int, rng: np.random.Generator, surface_frac: float = 0.0) -> torch.Tensor:
-    shapes = []
-    for _ in range(pool_size):
-        if surface_frac > 0 and rng.random() < surface_frac:
-            dense = sample_procedural_3d_shape(max(n_pts * 4, 1024), rng)
-            shapes.append(_shellify(dense, n_pts))
-        else:
-            shapes.append(sample_procedural_3d_shape(n_pts, rng))
+def gen_shape_3d(
+    n_pts: int,
+    rng: np.random.Generator,
+    surface_frac: float = 0.0,
+    broad_frac: float = 0.0,
+    guard: BenchGuard | None = None,
+) -> np.ndarray:
+    """One training shape. With broad_frac=0 the RNG stream matches the original pool builder."""
+    surface = surface_frac > 0 and rng.random() < surface_frac
+    if broad_frac > 0 and rng.random() < broad_frac:
+        for _ in range(12):
+            shape = sample_broad_3d_shape(n_pts, rng, surface=surface)
+            if guard is None or not guard.too_close(shape):
+                return shape
+        raise RuntimeError("bench guard rejected 12 broad shapes in a row")
+    if surface:
+        return _shellify(sample_procedural_3d_shape(max(n_pts * 4, 1024), rng), n_pts)
+    return sample_procedural_3d_shape(n_pts, rng)
+
+
+def build_pool_3d(
+    pool_size: int,
+    n_pts: int,
+    rng: np.random.Generator,
+    surface_frac: float = 0.0,
+    broad_frac: float = 0.0,
+    guard: BenchGuard | None = None,
+) -> torch.Tensor:
+    shapes = [gen_shape_3d(n_pts, rng, surface_frac, broad_frac, guard) for _ in range(pool_size)]
     return torch.from_numpy(np.stack(shapes, axis=0))
 
 
@@ -313,15 +348,39 @@ def main() -> None:
         except Exception:
             pass
 
-    print(f"Generating {cfg.pool_size} procedural 3D shapes...", flush=True)
-    pool = build_pool_3d(cfg.pool_size, cfg.max_cells, rng, cfg.surface_frac).to(device)
+    guard = BenchGuard(cfg.bench_guard) if cfg.bench_guard > 0 else None
+    # Online mode on a fine-tune never needs the pool (Stage A is skipped), so do not build it.
+    pool = None
+    if not (cfg.online_data and cfg.init_from is not None):
+        print(f"Generating {cfg.pool_size} procedural 3D shapes...", flush=True)
+        pool = build_pool_3d(
+            cfg.pool_size, cfg.max_cells, rng, cfg.surface_frac, cfg.broad_frac, guard
+        ).to(device)
+    gen_rng = np.random.default_rng([cfg.seed, 1])  # own stream: used only by the producer thread
+    gen_wait = 0.0
+    gen_pool = ThreadPoolExecutor(max_workers=1)
+
+    def make_batch() -> torch.Tensor:
+        t_g = time.perf_counter()
+        b = [gen_shape_3d(cfg.max_cells, gen_rng, cfg.surface_frac, cfg.broad_frac, guard)
+             for _ in range(cfg.batch_size)]
+        make_batch.last_s = time.perf_counter() - t_g  # type: ignore[attr-defined]
+        return torch.from_numpy(np.stack(b).astype(np.float32))
+
+    next_batch = gen_pool.submit(make_batch) if cfg.online_data else None
+    gen_s: list[float] = []
 
     # Fixed validation set: fresh procedural shapes only (VAL_SEED stream, disjoint from the train
     # pool seed and from the bench test set). Held-out / test shapes are never used for selection.
     val_rng = np.random.default_rng(VAL_SEED)
     val_np = [sample_procedural_3d_shape(cfg.max_cells, val_rng) for _ in range(cfg.n_val)]
+    if cfg.n_val_broad > 0:
+        vb_rng = np.random.default_rng([VAL_SEED, 1])
+        val_np += [sample_broad_3d_shape(cfg.max_cells, vb_rng, surface=bool(i % 2))
+                   for i in range(cfg.n_val_broad)]
     val_targets = torch.from_numpy(np.stack(val_np).astype(np.float32)).to(device)
-    print(f"Validation set: {val_targets.shape[0]} procedural shapes (seed {VAL_SEED})", flush=True)
+    print(f"Validation set: {val_targets.shape[0]} procedural shapes (seed {VAL_SEED}, "
+          f"{cfg.n_val_broad} broad)", flush=True)
 
     # Cached browser-fitted fields (frozen) for a fraction of each batch; fit once, reuse across runs.
     fit_data = None
@@ -367,6 +426,7 @@ def main() -> None:
     pre_sched = torch.optim.lr_scheduler.CosineAnnealingLR(pre_opt, T_max=pre_steps, eta_min=2e-4)
     t_pre = time.perf_counter()
     for pstep in range(1, pre_steps + 1):
+        assert pool is not None
         idx = torch.randint(0, cfg.pool_size, (32,), device=device)
         tgt_p = pool[idx]
         dna_p = torch.clamp(
@@ -410,14 +470,24 @@ def main() -> None:
     }
 
     for step in range(1, cfg.steps + 1):
-        if step % 250 == 0:
-            fresh = build_pool_3d(48, cfg.max_cells, rng, cfg.surface_frac).to(device)
-            slot = (step // 250 * 48) % cfg.pool_size
-            pool[slot : slot + 48] = fresh[: min(48, cfg.pool_size - slot)]
-
         n_fit = round(cfg.fit_frac * cfg.batch_size) if fit_data is not None else 0
-        idx = torch.randint(0, cfg.pool_size, (cfg.batch_size - n_fit,), device=device)
-        target = pool[idx]
+        if cfg.online_data:
+            t_w = time.perf_counter()
+            assert next_batch is not None
+            target = next_batch.result().to(device)[: cfg.batch_size - n_fit]
+            gen_wait += time.perf_counter() - t_w
+            gen_s.append(make_batch.last_s)  # type: ignore[attr-defined]
+            next_batch = gen_pool.submit(make_batch)
+        else:
+            assert pool is not None
+            if step % 250 == 0:
+                fresh = build_pool_3d(
+                    48, cfg.max_cells, rng, cfg.surface_frac, cfg.broad_frac, guard
+                ).to(device)
+                slot = (step // 250 * 48) % cfg.pool_size
+                pool[slot : slot + 48] = fresh[: min(48, cfg.pool_size - slot)]
+            idx = torch.randint(0, cfg.pool_size, (cfg.batch_size - n_fit,), device=device)
+            target = pool[idx]
         if cfg.rotate_augment:
             rot = random_rotations(cfg.batch_size - n_fit, device)
             target = torch.einsum("bij,bnj->bni", rot, target)
@@ -502,7 +572,8 @@ def main() -> None:
             print(
                 f"  [3d] step {step:4d}/{cfg.steps} | {elapsed:5.1f}s | loss={loss.item():.4f} | "
                 f"dna={l_dna.item():.3f} ch1={ch1.item():.4f} ch2={ch2.item():.4f} | "
-                f"n1={alive1.sum(1).mean().item():.0f} (+{reg_births / cfg.batch_size:.0f} born)",
+                f"n1={alive1.sum(1).mean().item():.0f} (+{reg_births / cfg.batch_size:.0f} born)"
+                + (f" | gen={np.mean(gen_s):.3f}s/batch wait={gen_wait:.1f}s" if gen_s else ""),
                 flush=True,
             )
 
@@ -512,7 +583,7 @@ def main() -> None:
         torch.mps.synchronize()
     train_s = time.perf_counter() - t0
 
-    if best_state is not None:
+    if best_state is not None and cfg.select_best:
         encoder.load_state_dict(best_state["encoder"])
         dna_field.load_state_dict(best_state["dna_field"])
         nca.load_state_dict(best_state["nca"])
@@ -537,7 +608,11 @@ def main() -> None:
         report = bench.run_bench(mods, cfg.bench_seeds, opts)
         (run_dir / "bench.json").write_text(json.dumps(report, indent=1) + "\n")
         print(bench.format_table(report), flush=True)
-    summary = {"train_seconds": round(train_s, 1), "device": dev_label, "val_init": round(init_val, 4),
+    gen_pool.shutdown(wait=False, cancel_futures=True)
+    summary = {"gen_s_per_batch": round(float(np.mean(gen_s)), 4) if gen_s else None,
+               "gen_wait_total_s": round(gen_wait, 2),
+               "guard_rejected": f"{guard.n_rejected}/{guard.n_checked}" if guard else None,
+               "train_seconds": round(train_s, 1), "device": dev_label, "val_init": round(init_val, 4),
                "val_best": round(best_val, 4), "bench_summary": report["summary"] if report else None}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"\n=== 3D DONE in {train_s:.1f}s | {ckpt_path} ===", flush=True)
