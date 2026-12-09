@@ -242,3 +242,64 @@ v4_ptsG mean chamfer all: CUDA 0.0553 vs MPS 0.0544 (readme4 0.0494 vs 0.0487; o
 Per-shape seed std is ~0.0005-0.004, so the ~0.001 device gap is ~1-2 sigma on the mean: roughly equal, but chaotic rollouts are not
 bit-identical across devices, so only compare numbers measured on the same device. Fetch path (runs/<RUN>/ + log) verified end to end.
 Session mnca-probe stopped; `colab sessions` shows none.
+
+## C1. Train the NCA on browser-fitted fields (v5_C1) + equal-steps control (v5_C1ctrl)
+
+**What changed:** scripts/train_3d.py + new scripts/fit_cache.py. A cache of 512 fitted fields
+(shapes: procedural pool, surface_frac 0.25, random SO(3) rotation baked in; seed 43 stream) is built
+once with the bench.fit_genome recipe (Adam, field lr 3e-3, z lr 0.02, 600 steps, 768 negatives,
+z clamp), batched with stacked per-shape weights (bmm). Check: batched final loss 0.217 vs 0.224
+sequential fit_genome on 3 shapes. Cost: **94 s for 512 fits** on MPS (0.18 s/field), saved to
+runs/cache/fit_v4_ptsG_512_s42.pt (gitignored); reruns load it. In training, `--fit-frac 0.5` makes 6 of
+12 batch items use their frozen cached field (output detached, like PointCloudField) AND their fitted z as
+NCA DNA; the other 6 use the old path (encoder z + PointCloudField). Fitted items get no dna_noise;
+l_dna and encoder only see the other 6. `--fit-val` validates on the fitted pipeline (12 val shapes, 600-step
+fit once, since enc/field are frozen at enc_lr_factor 0).
+
+**Recipe:** from runs/v4_ptsG/model.pt, ptsG's flags (taken from the checkpoint config): 800 steps, bs 12, lr 1e-4,
+t_grow 45, t_regrow 24, fire 1.0, births 12, dna_noise .08, enc_lr_factor 0, deep supervision, saturation .05,
+rotate, surface .25, point_field, ot 1.0, repel .11, chemotaxis .15, seed 42, val_every 100.
+Commands (same for both, run sequentially; control differs only in `--fit-frac 0`):
+`.venv/bin/python scripts/train_3d.py --run-name v5_C1 --steps 800 --init-from runs/v4_ptsG/model.pt ... --point-field --ot-weight 1.0 --bench-seeds 0 --fit-val --fit-frac 0.5 --fit-pool 512`
+then `.venv/bin/python scripts/bench.py --ckpt runs/<run>/model.pt --seeds 3`. Logs: runs/logs/v5_C1.log, v5_C1ctrl.log.
+Training time: C1 1301 s, ctrl 1253 s (fitted half adds ~4%).
+
+**Checkpoint selection (important):** both use best-on-fitted-val with the init as a candidate.
+- C1 val (fitted pipeline): init .0239, 100: **.0234 (selected)**, 200 .0252, 300 .0286, 400 .0305, 500 .0298, 600 .0278, 700 .0260, final worse than step 100.
+  So the C1 model benched below is effectively the **step-100** checkpoint, not 800 steps.
+- ctrl val: init .0239, 100 .0272, 200 .0263, 300 .0269, 400 .0243, 500 .0256, 600 .0248, 700 .0246, **800 .0238 (selected)**.
+So the two benched models are NOT equal-step; the end-of-training C1 model was never benched (no last-step save).
+
+### Bench (3 seeds, mean +- std over fit seeds; std is fit noise only, one training run each)
+| shape | floor | v4_ptsG | v5_C1 | v5_C1ctrl | C1/floor | ptsG/floor |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| bunny | 0.0285 | 0.0464 +- 0.0007 | 0.0459 +- 0.0000 | 0.0469 +- 0.0007 | 1.61 | 1.63 |
+| teapot | 0.0289 | 0.0435 +- 0.0003 | 0.0432 +- 0.0001 | 0.0437 +- 0.0012 | 1.49 | 1.50 |
+| starfish3d | 0.0433 | 0.0438 +- 0.0004 | 0.0438 +- 0.0001 | 0.0449 +- 0.0002 | 1.01 | 1.01 |
+| torus | 0.0527 | 0.0612 +- 0.0004 | 0.0633 +- 0.0028 | 0.0611 +- 0.0009 | 1.20 | 1.16 |
+| helix | 0.0417 | 0.0455 +- 0.0003 | 0.0455 +- 0.0009 | 0.0476 +- 0.0011 | 1.09 | 1.09 |
+| trefoil | 0.0369 | 0.0422 +- 0.0004 | 0.0424 +- 0.0006 | 0.0442 +- 0.0010 | 1.15 | 1.14 |
+| mug | 0.0525 | 0.0547 +- 0.0008 | 0.0551 +- 0.0007 | 0.0547 +- 0.0002 | 1.05 | 1.04 |
+| letterE | 0.0268 | 0.0374 +- 0.0005 | 0.0381 +- 0.0007 | 0.0367 +- 0.0012 | 1.42 | 1.39 |
+| twoblobs | 0.0316 | 0.1327 +- 0.0040 | 0.1300 +- 0.0054 | 0.1336 +- 0.0013 | 4.12 | 4.20 |
+| plate_hole | 0.0330 | 0.0362 +- 0.0006 | 0.0376 +- 0.0006 | 0.0363 +- 0.0006 | 1.14 | 1.10 |
+
+| headline | v4_ptsG | v5_C1 | v5_C1ctrl |
+| :--- | :---: | :---: | :---: |
+| mean chamfer (all 10) | 0.0544 | 0.0545 | 0.0550 |
+| mean chamfer / floor | 1.53 | 1.53 | 1.54 |
+| mean outside fraction | 0.276 | 0.287 | 0.284 |
+| mean regrow chamfer | 0.0546 | 0.0555 | 0.0499 (twoblobs regrow 0.084 +- 0.020, one-off; others ~same) |
+| mean legacy | 0.0455 | 0.0448 | 0.0458 |
+
+**Verdict: no measurable gain; null result.** Mean chamfer/floor is 1.53 / 1.53 / 1.54 -- all within noise
+(per-shape fit std ~0.0005-0.003; training-run variance is unmeasured and likely larger). C1 vs control: C1 is
+slightly better on helix/trefoil/starfish (~1-2 sigma, 0.002) and slightly worse on letterE/plate_hole/torus
+(torus +0.0021 = 0.0633 +- 0.0028 vs 0.0611, noise); twoblobs is still ~4.1x for all three. The oracle-vs-fitted
+mismatch does not seem to be what limits these shapes: the fitted-field validation got *worse* when training on
+fitted fields for 300-600 steps (.0234 -> .0305) before recovering, so this recipe/lr is not helping on the fitted
+pipeline. Caveats: (1) C1's selected ckpt is step 100 (almost ptsG itself), so this tests a 100-step fine-tune
+with half fitted fields, not 800; (2) one training run each; (3) val is 12 shapes of the legacy weighted
+chamfer, a noisy selector. A cleaner retest would save the last-step ckpt, or select by bench-style metric,
+and use several training seeds. Not worth more compute until the real headroom items (twoblobs coverage, volume vs
+surface) are attacked, since neither fitted nor oracle fields fix them.

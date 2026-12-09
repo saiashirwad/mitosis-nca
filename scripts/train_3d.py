@@ -12,6 +12,7 @@ import tyro
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
+import fit_cache  # noqa: E402
 
 from mitosis_nca.model import (  # noqa: E402
     DNAField,
@@ -110,6 +111,16 @@ class Train3DConfig:
     """Procedural validation shapes (drawn from VAL_SEED; held-out/test shapes are never in validation)."""
     bench_seeds: int = 1
     """Seeds for the end-of-training bench (scripts/bench.py pipeline); 0 skips it."""
+    fit_frac: float = 0.0
+    """Fraction of each batch whose NCA field probe is a cached, frozen *browser-fitted* DNAField."""
+    fit_pool: int = 512
+    """Number of shapes whose genome fit (bench.fit_genome recipe) is cached for fit_frac."""
+    fit_steps: int = 600
+    """Adam steps of the cached genome fit (browser recipe)."""
+    fit_cache: str = ""
+    """Cache name -> runs/cache/<name>.pt (default: derived from init_from, fit_pool, seed)."""
+    fit_val: bool = False
+    """Validate with the fitted-field pipeline (fit_steps fit per val shape) instead of ES/points."""
 
 
 def _shellify(pts1024: np.ndarray, n: int) -> np.ndarray:
@@ -219,6 +230,32 @@ def eval_val_zero_shot(encoder, dna_field, nca, val_targets: torch.Tensor, steps
     return float(ch.item())
 
 
+@torch.no_grad()
+def eval_val_fitted(encoder, nca, fit: dict, val_targets: torch.Tensor, steps: int = 90) -> float:
+    """Weighted Chamfer of the browser pipeline: grow on each val shape's *fitted* field and z."""
+    encoder.eval(); nca.eval()
+    k = val_targets.shape[0]
+    fld = fit_cache.BatchedDNAField(fit["params"])
+    z = fit["z"]
+    with bench.preserve_rng():
+        pos, h, alive, mass = nca.init_embryo(k, val_targets.shape[1], val_targets.device)
+        pos, h, alive, mass, _ = nca.rollout(pos, h, alive, mass, z, fld, steps=steps, max_births=12, fire_rate=1.0)
+        ch, _ = weighted_chamfer_loss(pos, alive, mass, val_targets)
+    encoder.train(); nca.train()
+    return float(ch.item())
+
+
+def fit_val_set(encoder, dna_field, val_targets: torch.Tensor, steps: int) -> dict:
+    with bench.preserve_rng():
+        torch.manual_seed(0)
+        encoder.eval()
+        with torch.no_grad():
+            z0 = encoder(val_targets)
+        encoder.train()
+        params, z = fit_cache.fit_genomes_batched(dna_field, z0, val_targets, steps)
+    return {"params": params, "z": z}
+
+
 def main() -> None:
     cfg = tyro.cli(Train3DConfig)
     device = torch.device(
@@ -286,6 +323,42 @@ def main() -> None:
     val_targets = torch.from_numpy(np.stack(val_np).astype(np.float32)).to(device)
     print(f"Validation set: {val_targets.shape[0]} procedural shapes (seed {VAL_SEED})", flush=True)
 
+    # Cached browser-fitted fields (frozen) for a fraction of each batch; fit once, reuse across runs.
+    fit_data = None
+    if cfg.fit_frac > 0:
+        assert cfg.init_from is not None, "fit cache needs a trained encoder/DNAField (--init-from)"
+        crng = np.random.default_rng(cfg.seed + 1)  # disjoint from the train pool, val and test seeds
+        ctg = build_pool_3d(cfg.fit_pool, cfg.max_cells, crng, cfg.surface_frac).to(device)
+        if cfg.rotate_augment:
+            with bench.preserve_rng():
+                torch.manual_seed(cfg.seed + 2)
+                ctg = torch.einsum("bij,bnj->bni", random_rotations(cfg.fit_pool, device), ctg)
+        meta = {"init_from": str(cfg.init_from), "n": cfg.fit_pool, "seed": cfg.seed,
+                "steps": cfg.fit_steps, "surface_frac": cfg.surface_frac,
+                "rotate": cfg.rotate_augment, "max_cells": cfg.max_cells}
+        name = cfg.fit_cache or f"fit_{Path(cfg.init_from).parent.name}_{cfg.fit_pool}_s{cfg.seed}"
+        encoder.eval()
+        fit_data = fit_cache.build_fit_cache(
+            ROOT_DIR / "runs/cache" / f"{name}.pt", meta, encoder, dna_field, ctg, cfg.fit_steps
+        )
+        encoder.train()
+        fit_data = {
+            "targets": fit_data["targets"].to(device), "z": fit_data["z"].to(device),
+            "params": [p.to(device) for p in fit_data["params"]],
+        }
+    val_fit = None
+    if cfg.fit_val:
+        val_fit = fit_val_set(encoder, dna_field, val_targets, cfg.fit_steps)
+        print(f"  [val] fitted {val_targets.shape[0]} val genomes ({cfg.fit_steps} steps)", flush=True)
+
+    def run_val() -> float:
+        nonlocal val_fit
+        if cfg.fit_val:
+            if cfg.enc_lr_factor > 0:  # field weights drift, so the val fits go stale
+                val_fit = fit_val_set(encoder, dna_field, val_targets, cfg.fit_steps)
+            return eval_val_fitted(encoder, nca, val_fit, val_targets, cfg.val_steps)
+        return eval_val_zero_shot(encoder, dna_field, nca, val_targets, cfg.val_steps, cfg.point_field)
+
     # Stage A: Fast pre-training of (ShapeEncoder + DNAField) with hard negatives
     pre_steps = 0 if cfg.init_from is not None else 3000
     pre_opt = torch.optim.AdamW(
@@ -327,7 +400,7 @@ def main() -> None:
     best_val = float("inf")
     best_state: dict[str, dict] | None = None
     # Baseline validation of the initial (or loaded) weights, for an honest comparison.
-    init_val = eval_val_zero_shot(encoder, dna_field, nca, val_targets, cfg.val_steps, cfg.point_field)
+    init_val = run_val()
     best_val = init_val
     print(f"  [val] initial zero-shot weighted Chamfer = {init_val:.4f}", flush=True)
     best_state = {
@@ -342,10 +415,11 @@ def main() -> None:
             slot = (step // 250 * 48) % cfg.pool_size
             pool[slot : slot + 48] = fresh[: min(48, cfg.pool_size - slot)]
 
-        idx = torch.randint(0, cfg.pool_size, (cfg.batch_size,), device=device)
+        n_fit = round(cfg.fit_frac * cfg.batch_size) if fit_data is not None else 0
+        idx = torch.randint(0, cfg.pool_size, (cfg.batch_size - n_fit,), device=device)
         target = pool[idx]
         if cfg.rotate_augment:
-            rot = random_rotations(cfg.batch_size, device)
+            rot = random_rotations(cfg.batch_size - n_fit, device)
             target = torch.einsum("bij,bnj->bni", rot, target)
 
         dna = encoder(target)
@@ -357,6 +431,12 @@ def main() -> None:
         l_dna = dna_field_loss(dna_field, dna, target, n_neg=384)
 
         fld = PointCloudField(target) if cfg.point_field else dna_field
+        if n_fit > 0:  # first n_fit items: frozen fitted field + fitted z (what the browser has)
+            ci = torch.randint(0, fit_data["targets"].shape[0], (n_fit,), device=device)
+            fitted = fit_cache.BatchedDNAField([p[ci] for p in fit_data["params"]])
+            fld = fit_cache.MixedField(fitted, fld, n_fit)
+            target = torch.cat([fit_data["targets"][ci], target], dim=0)
+            dna = torch.cat([fit_data["z"][ci], dna], dim=0)
         pos, h, alive, mass = nca.init_embryo(cfg.batch_size, cfg.max_cells, device)
         if cfg.deep_supervision:
             # Supervise intermediate growth states too, backprop through the whole rollout.
@@ -407,7 +487,7 @@ def main() -> None:
 
         # Checkpoint selection on the FIXED validation set (not the current train batch).
         if step % cfg.val_every == 0 or step == cfg.steps:
-            val_ch = eval_val_zero_shot(encoder, dna_field, nca, val_targets, cfg.val_steps, cfg.point_field)
+            val_ch = run_val()
             print(f"  [val] step {step} zero-shot = {val_ch:.4f} (best {best_val:.4f})", flush=True)
             if val_ch < best_val:
                 best_val = val_ch
