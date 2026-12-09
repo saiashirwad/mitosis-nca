@@ -2,7 +2,7 @@ import { clock, frames, readback } from '@typegpu/kit';
 import * as web from '@typegpu/kit/web';
 import tgpu, { d, std } from 'typegpu';
 import { DNA_DIM, DNA_H, runShapeEncoder, type WeightsManifest } from './dna';
-import { createGpuGenomeTrainer } from './genome';
+import { createGpuGenomeTrainer, pcg, u01 } from './genome';
 import { makeStarfish3D, TARGET_PTS, type TargetShape3D } from './shapes';
 
 const N_SLOTS = 256;
@@ -13,6 +13,10 @@ const DIM = 3;
 // [h(16), mean_near(16), mean_far(16), grad_near(48), grad_far(48), dens(2), local_coord(3), stencil(7), dna(48)] = 204
 const NCA_IN = CHANNELS * (3 + 2 * DIM) + 2 + DIM + (1 + 2 * DIM) + DNA_DIM;
 const NCA_OUT = CHANNELS * 2 + DIM * 2 + 1; // 39
+// fill_attract probe points (xyz + weight) live after the N_SLOTS bud entries in budOut, because
+// WebGPU allows only 8 storage buffers per compute stage and the step pass already binds 8.
+const FILL_K_MAX = 512;
+const BUD_LEN = N_SLOTS + FILL_K_MAX;
 const NUM_LINK_PAIRS = (N_SLOTS * (N_SLOTS - 1)) / 2; // 32,640
 
 const SimParams = d.struct({
@@ -40,8 +44,17 @@ const SimParams = d.struct({
   oNcaB1: d.u32,
   oNcaW2: d.u32,
   oNcaB2: d.u32,
-  _pad1: d.u32,
-  _pad2: d.u32,
+  // fill_attract (0 = off); mirrors MitosisNCA.fill_*
+  fillAttract: d.f32,
+  fillK: d.u32,
+  fillRho: d.f32,
+  fillSigma: d.f32,
+  fillGate: d.f32,
+  // field mode (0 = fitted DNAField MLP, 1 = point cloud over the input points); mirrors PointCloudField
+  fieldMode: d.u32,
+  pcRadius: d.f32,
+  pcWidth: d.f32,
+  oPts: d.u32, // float offset of the xyz point list inside the weights buffer
 });
 
 const stepLayout = tgpu.bindGroupLayout({
@@ -49,7 +62,7 @@ const stepLayout = tgpu.bindGroupLayout({
   hIn: { storage: d.arrayOf(d.f32, N_SLOTS * CHANNELS), access: 'readonly' },
   posOut: { storage: d.arrayOf(d.vec4f, N_SLOTS), access: 'mutable' },
   hOut: { storage: d.arrayOf(d.f32, N_SLOTS * CHANNELS), access: 'mutable' },
-  budOut: { storage: d.arrayOf(d.vec4f, N_SLOTS), access: 'mutable' }, // divDir.xyz + divProb
+  budOut: { storage: d.arrayOf(d.vec4f, BUD_LEN), access: 'mutable' }, // [0,N): divDir.xyz + divProb; [N,N+K): fill points
   budHOut: { storage: d.arrayOf(d.f32, N_SLOTS * CHANNELS), access: 'mutable' },
   dna: { storage: d.arrayOf(d.f32, DNA_DIM), access: 'readonly' },
   weights: { storage: d.arrayOf(d.f32), access: 'readonly' },
@@ -59,7 +72,7 @@ const stepLayout = tgpu.bindGroupLayout({
 const mitosisLayout = tgpu.bindGroupLayout({
   posOut: { storage: d.arrayOf(d.vec4f, N_SLOTS), access: 'mutable' },
   hOut: { storage: d.arrayOf(d.f32, N_SLOTS * CHANNELS), access: 'mutable' },
-  budOut: { storage: d.arrayOf(d.vec4f, N_SLOTS), access: 'readonly' },
+  budOut: { storage: d.arrayOf(d.vec4f, BUD_LEN), access: 'readonly' },
   budHOut: { storage: d.arrayOf(d.f32, N_SLOTS * CHANNELS), access: 'readonly' },
   flash: { storage: d.arrayOf(d.f32, N_SLOTS), access: 'mutable' },
   params: { uniform: SimParams },
@@ -85,6 +98,19 @@ const sigmoid = tgpu.fn([d.f32], d.f32)((x) => {
 const evalDnaProbe = tgpu.fn([d.vec3f], d.f32)((coord) => {
   'use gpu';
   const p = stepLayout.$.params;
+  if (p.fieldMode === d.u32(1)) {
+    // PointCloudField: sigmoid((radius - min_j ||coord - pts_j||) / width) over the TARGET_PTS input points,
+    // stored as xyz triples after the weights (the step pass is already at 8 storage buffers).
+    let best = d.f32(1e30);
+    for (let j = d.u32(0); j < TARGET_PTS; j++) {
+      const o = p.oPts + j * 3;
+      const dx = coord.x - stepLayout.$.weights[o];
+      const dy = coord.y - stepLayout.$.weights[o + 1];
+      const dz = coord.z - stepLayout.$.weights[o + 2];
+      best = std.min(best, dx * dx + dy * dy + dz * dz);
+    }
+    return sigmoid((p.pcRadius - std.sqrt(best)) / p.pcWidth);
+  }
   const inDim = d.u32(3 + DNA_DIM);
   const a1 = d.arrayOf(d.f32, DNA_H)();
   const a2 = d.arrayOf(d.f32, DNA_H)();
@@ -114,6 +140,40 @@ const evalDnaProbe = tgpu.fn([d.vec3f], d.f32)((coord) => {
     logit += stepLayout.$.weights[p.oDfW2 + j] * a2[j];
   }
   return sigmoid(logit);
+});
+
+/**
+ * fill_attract pass 1: one thread per probe point. Draws a uniform point in [-1, 1]^3, evaluates the
+ * fitted field there, and weights it by relu(occupancy - min(1, cell density / rho)), where density
+ * is a sum of Gaussians (fillSigma) over living cells (MitosisNCA._fill_pull).
+ */
+export const fillPointsFn = tgpu.computeFn({
+  workgroupSize: [64],
+  in: { gid: d.builtin.globalInvocationId },
+})(({ gid }) => {
+  'use gpu';
+  const k = gid.x;
+  const p = stepLayout.$.params;
+  if (k >= p.fillK) {
+    return;
+  }
+  const key = pcg(p.step * d.u32(2654435761) + k * d.u32(40503) + d.u32(2246822519));
+  const pt = d.vec3f(
+    u01(key + d.u32(1)) * 2.0 - 1.0,
+    u01(key + d.u32(2)) * 2.0 - 1.0,
+    u01(key + d.u32(3)) * 2.0 - 1.0,
+  );
+  const occ = evalDnaProbe(pt);
+  const inv2 = 1.0 / (2.0 * p.fillSigma * p.fillSigma);
+  let dens = d.f32(0.0);
+  for (let j = d.u32(0); j < N_SLOTS; j++) {
+    const c = stepLayout.$.posIn[j];
+    if (c.w < 0.5) continue;
+    const dv = d.vec3f(pt.x - c.x, pt.y - c.y, pt.z - c.z);
+    dens += std.exp(-(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z) * inv2);
+  }
+  const weight = std.max(occ - std.min(dens / p.fillRho, 1.0), 0.0);
+  stepLayout.$.budOut[N_SLOTS + k] = d.vec4f(pt.x, pt.y, pt.z, weight);
 });
 
 export const stepCellsFn = tgpu.computeFn({
@@ -291,10 +351,27 @@ export const stepCellsFn = tgpu.computeFn({
   );
   // Chemotaxis: drift up the DNAField occupancy gradient (matches MitosisNCA.chemotaxis)
   const chemoK = p.chemotaxis * (1.0 - z[149]);
+  // fill_attract: mean over probe points of weight * unit vector to the point (opt-in)
+  let pull = d.vec3f(0.0);
+  if (p.fillAttract > 0.0) {
+    for (let k = d.u32(0); k < p.fillK; k++) {
+      const fp = stepLayout.$.budOut[N_SLOTS + k];
+      if (fp.w <= 0.0) continue;
+      const dv = d.vec3f(fp.x - selfP.x, fp.y - selfP.y, fp.z - selfP.z);
+      const invLen = 1.0 / (std.sqrt(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z) + 1e-3);
+      pull = d.vec3f(
+        pull.x + fp.w * dv.x * invLen,
+        pull.y + fp.w * dv.y * invLen,
+        pull.z + fp.w * dv.z * invLen,
+      );
+    }
+    const pullK = (p.fillAttract * (1.0 - p.fillGate * z[149])) / d.f32(p.fillK);
+    pull = d.vec3f(pull.x * pullK, pull.y * pullK, pull.z * pullK);
+  }
   const disp = d.vec3f(
-    dpos.x + 0.28 * fRep.x + softWall.x + chemoK * (z[150] - z[151]),
-    dpos.y + 0.28 * fRep.y + softWall.y + chemoK * (z[152] - z[153]),
-    dpos.z + 0.28 * fRep.z + softWall.z + chemoK * (z[154] - z[155]),
+    dpos.x + 0.28 * fRep.x + softWall.x + chemoK * (z[150] - z[151]) + pull.x,
+    dpos.y + 0.28 * fRep.y + softWall.y + chemoK * (z[152] - z[153]) + pull.y,
+    dpos.z + 0.28 * fRep.z + softWall.z + chemoK * (z[154] - z[155]) + pull.z,
   );
   stepLayout.$.posOut[i] = d.vec4f(selfP.x + disp.x, selfP.y + disp.y, selfP.z + disp.z, 1.0);
 
@@ -637,6 +714,8 @@ export interface MitosisTelemetry {
   dnaLoss: number;
   dnaPreview: number[]; // first 24 DNA bars for live barcode
   tuning: boolean;
+  /** 'fit' = per-mesh fitted DNAField genome; 'points' = point-cloud field over the input points. */
+  fieldMode: 'fit' | 'points';
 }
 
 export interface MitosisSim3D {
@@ -649,6 +728,10 @@ export interface MitosisSim3D {
   zoomBy(delta: number): void;
   resetCamera(): void;
   amputateBrush(px: number, py: number, radiusPx: number, width: number, height: number): number;
+  /** Latest read-back cell slots (xyz + alive), ~12 Hz behind the GPU. */
+  getCells(): Float32Array;
+  /** The 256 points of the current shape (encoder input and, in points mode, the field). */
+  getTargetPoints(): Float32Array;
   loadShapeAndTune(shape: TargetShape3D, adamSteps?: number): Promise<void>;
   refineDnaMore(extraSteps?: number): Promise<void>;
   destroy(): void;
@@ -685,18 +768,26 @@ export async function createMitosisSim3D(
     root.createBuffer(d.arrayOf(d.f32, N_SLOTS * CHANNELS)).$usage('storage'),
     root.createBuffer(d.arrayOf(d.f32, N_SLOTS * CHANNELS)).$usage('storage'),
   ] as const;
-  const budBuf = root.createBuffer(d.arrayOf(d.vec4f, N_SLOTS)).$usage('storage');
+  const budBuf = root.createBuffer(d.arrayOf(d.vec4f, BUD_LEN)).$usage('storage');
   const budHBuf = root.createBuffer(d.arrayOf(d.f32, N_SLOTS * CHANNELS)).$usage('storage');
   const flashBuf = root.createBuffer(d.arrayOf(d.f32, N_SLOTS)).$usage('storage');
   const dnaBuf = root.createBuffer(d.arrayOf(d.f32, DNA_DIM)).$usage('storage');
   const targetBuf = root.createBuffer(d.arrayOf(d.vec4f, TARGET_PTS)).$usage('storage');
-  const weightsBuf = root.createBuffer(d.arrayOf(d.f32, weightsArr.length)).$usage('storage');
+  const pointsMode = manifest.field_mode === 'points';
+  // Points mode appends the TARGET_PTS input points (xyz) after the weights; fit mode is unchanged.
+  const ptsOffset = weightsArr.length;
+  const weightsBuf = root
+    .createBuffer(d.arrayOf(d.f32, ptsOffset + (pointsMode ? TARGET_PTS * 3 : 0)))
+    .$usage('storage');
   const paramsUni = root.createUniform(SimParams);
 
   root.device.queue.writeBuffer(root.unwrap(weightsBuf), 0, weightsArr);
-  const genome = createGpuGenomeTrainer(root, weightsBuf, dnaBuf, manifest, targetBuf);
+  const genome = pointsMode
+    ? null
+    : createGpuGenomeTrainer(root, weightsBuf, dnaBuf, manifest, targetBuf);
 
   const stepPipeline = root.createComputePipeline({ compute: stepCellsFn });
+  const fillPipeline = root.createComputePipeline({ compute: fillPointsFn });
   const mitosisPipeline = root.createComputePipeline({ compute: mitosisPassFn });
 
   const glowBlend: GPUBlendState = {
@@ -785,16 +876,20 @@ export async function createMitosisSim3D(
     decode: (bytes) => new Float32Array(bytes.slice(0)),
   });
 
-  const lossProbe = readback.create(root, genome.lossBuf, {
-    hz: 8,
-    bytes: true,
-    decode: (bytes) => new Float32Array(bytes.slice(0))[0],
-  });
-  const dnaProbe = readback.create(root, dnaBuf, {
-    hz: 8,
-    bytes: true,
-    decode: (bytes) => new Float32Array(bytes.slice(0)),
-  });
+  const lossProbe = genome
+    ? readback.create(root, genome.lossBuf, {
+        hz: 8,
+        bytes: true,
+        decode: (bytes) => new Float32Array(bytes.slice(0))[0],
+      })
+    : null;
+  const dnaProbe = genome
+    ? readback.create(root, dnaBuf, {
+        hz: 8,
+        bytes: true,
+        decode: (bytes) => new Float32Array(bytes.slice(0)),
+      })
+    : null;
 
   function emitTelemetry() {
     onTelemetry({
@@ -806,8 +901,13 @@ export async function createMitosisSim3D(
       dnaLoss,
       dnaPreview: Array.from(currentDna.subarray(0, 24)),
       tuning,
+      fieldMode: pointsMode ? 'points' : 'fit',
     });
   }
+
+  const fillAttract = manifest.fill_attract ?? 0;
+  const fillK = Math.min(FILL_K_MAX, Math.max(1, Math.round(manifest.fill_k ?? 32)));
+  const fillOn = fillAttract > 0;
 
   function writeUniforms(timeSec: number) {
     const w = Math.max(1, surf.width);
@@ -844,8 +944,15 @@ export async function createMitosisSim3D(
       oNcaB1: o['nca.cell_mlp.2.bias'],
       oNcaW2: o['nca.cell_mlp.4.weight'],
       oNcaB2: o['nca.cell_mlp.4.bias'],
-      _pad1: 0,
-      _pad2: 0,
+      fillAttract,
+      fillK,
+      fillRho: manifest.fill_rho ?? 3.0,
+      fillSigma: manifest.fill_sigma ?? 0.12,
+      fillGate: manifest.fill_gate ?? 0.0,
+      fieldMode: pointsMode ? 1 : 0,
+      pcRadius: manifest.pc_radius ?? 0.095,
+      pcWidth: manifest.pc_width ?? 0.05,
+      oPts: ptsOffset,
     });
   }
 
@@ -881,6 +988,14 @@ export async function createMitosisSim3D(
       tgt4[i * 4 + 3] = 1.0;
     }
     root.device.queue.writeBuffer(root.unwrap(targetBuf), 0, tgt4);
+    if (pointsMode) {
+      // The same TARGET_PTS points feed the encoder (DNA) and the point-cloud field.
+      root.device.queue.writeBuffer(
+        root.unwrap(weightsBuf),
+        ptsOffset * 4,
+        new Float32Array(s.pts.subarray(0, TARGET_PTS * 3)),
+      );
+    }
   }
 
   /** Fine-tune the DNAField weights + DNA by Adam on the GPU, spread over frames. */
@@ -888,12 +1003,23 @@ export async function createMitosisSim3D(
     const myToken = ++tuneToken;
     tuneResolve?.();
     uploadTargetGhost(s);
+    if (pointsMode) {
+      // No genome fit: the field is the point cloud itself, so growth starts immediately.
+      if (!fromCurrent) {
+        currentDna.set(runShapeEncoder(s.pts, weightsArr, manifest.offsets));
+        root.device.queue.writeBuffer(root.unwrap(dnaBuf), 0, currentDna);
+        seedOneCell();
+      }
+      tuning = false;
+      emitTelemetry();
+      return Promise.resolve();
+    }
     if (fromCurrent) {
       dnaTotalGens = dnaGen + adamSteps;
     } else {
       currentDna.set(runShapeEncoder(s.pts, weightsArr, manifest.offsets));
       root.device.queue.writeBuffer(root.unwrap(dnaBuf), 0, currentDna);
-      genome.reset();
+      genome?.reset();
       seedOneCell();
       dnaGen = 0;
       dnaTotalGens = adamSteps;
@@ -916,7 +1042,7 @@ export async function createMitosisSim3D(
     pitch += (targetPitch - pitch) * damp;
     dist += (targetDist - dist) * damp;
 
-    if (tuning) {
+    if (tuning && genome) {
       const n = Math.min(ADAM_STEPS_PER_FRAME, dnaTotalGens - dnaGen);
       if (n > 0) {
         genome.step(frame.encoder, n);
@@ -929,8 +1055,8 @@ export async function createMitosisSim3D(
       }
       emitTelemetry();
     }
-    lossProbe.capture(frame);
-    dnaProbe.capture(frame);
+    lossProbe?.capture(frame);
+    dnaProbe?.capture(frame);
 
     const toRun = simClock.update(frame.dt) + pendingSteps;
     pendingSteps = 0;
@@ -939,6 +1065,11 @@ export async function createMitosisSim3D(
       step++;
       writeUniforms(frame.time);
       const pass = frame.encoder.beginComputePass();
+      if (fillOn) {
+        pass.setPipeline(fillPipeline);
+        pass.setBindGroup(stepGroups[cur]);
+        pass.dispatchWorkgroups(Math.ceil(fillK / 64));
+      }
       pass.setPipeline(stepPipeline);
       pass.setBindGroup(stepGroups[cur]);
       pass.dispatchWorkgroups(Math.ceil(N_SLOTS / 64));
@@ -977,9 +1108,9 @@ export async function createMitosisSim3D(
     rpass.draw(6, N_SLOTS);
     rpass.end();
 
-    const lossSample = lossProbe.take();
+    const lossSample = lossProbe?.take();
     if (lossSample !== undefined && lossSample !== null) dnaLoss = lossSample;
-    const dnaSample = dnaProbe.take();
+    const dnaSample = dnaProbe?.take();
     if (dnaSample) currentDna.set(dnaSample);
 
     const sample = posProbe.take();
@@ -1022,6 +1153,12 @@ export async function createMitosisSim3D(
       targetYaw = 0.55;
       targetPitch = 0.28;
       targetDist = 2.6;
+    },
+    getCells() {
+      return latestPos.slice();
+    },
+    getTargetPoints() {
+      return shape.pts.slice(0, TARGET_PTS * 3);
     },
     amputateBrush(px: number, py: number, radiusPx: number, width: number, height: number): number {
       const r2 = radiusPx * radiusPx;
@@ -1072,9 +1209,9 @@ export async function createMitosisSim3D(
       loop.destroy();
       posProbe.destroy();
       tuneToken++;
-      lossProbe.destroy();
-      dnaProbe.destroy();
-      genome.destroy();
+      lossProbe?.destroy();
+      dnaProbe?.destroy();
+      genome?.destroy();
       surf.destroy();
       root.destroy();
     },

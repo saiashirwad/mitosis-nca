@@ -40,6 +40,7 @@
     dnaLoss: 0,
     dnaPreview: Array(24).fill(0),
     tuning: true,
+    fieldMode: 'fit',
   });
 
   function onPointerDown(e: PointerEvent) {
@@ -169,6 +170,10 @@
           return;
         }
         sim = instance;
+        // Test hook: ?debug exposes the sim (and a shape picker) to automated browser checks.
+        if (location.search.includes('debug')) {
+          Object.assign(window, { __sim: instance, __select: selectShape });
+        }
       })
       .catch((err: unknown) => {
         error = err instanceof Error ? err.message : String(err);
@@ -232,9 +237,13 @@
     <span><i>Cells</i><b>{telemetry.aliveCount}</b>/256</span>
     <span><i>Step</i><b>{telemetry.step}</b></span>
     <span>
-      <i>Genome tune</i>
+      <i>{telemetry.fieldMode === 'points' ? 'Field' : 'Genome tune'}</i>
       <b class:live={telemetry.tuning}>
-        {telemetry.tuning ? `Step ${telemetry.dnaGen}/${telemetry.dnaTotalGens}` : `Locked (${telemetry.dnaLoss.toFixed(3)})`}
+        {telemetry.fieldMode === 'points'
+          ? 'Point cloud'
+          : telemetry.tuning
+            ? `Step ${telemetry.dnaGen}/${telemetry.dnaTotalGens}`
+            : `Locked (${telemetry.dnaLoss.toFixed(3)})`}
       </b>
     </span>
   </div>
@@ -273,7 +282,9 @@
     </div>
     <div class="row">
       <button onclick={() => sim?.growFromOneSeed()}>1-Cell Regrow</button>
-      <button onclick={() => void sim?.refineDnaMore(200)}>+200 Fine-tune Steps</button>
+      {#if telemetry.fieldMode !== 'points'}
+        <button onclick={() => void sim?.refineDnaMore(200)}>+200 Fine-tune Steps</button>
+      {/if}
     </div>
   </div>
 

@@ -100,7 +100,6 @@ Full tables / outside / legacy for the other two: runs/bench/*.json (gitignored)
   Smoke test: train_3d.py --steps 3 --init-from runs/v4_ptsG/model.pt ran end to end (val + bench).
 - shapes3d.py: starfish/torus inside-functions exposed (no behaviour change).
 
-
 ## B. Eval-only ablations of v4_ptsG (no training)
 
 **What changed:** bench.py got RunOpts / CLI flags (defaults reproduce A1 exactly; verified bunny and
@@ -217,7 +216,6 @@ n_cells is 256 (pool cap) for every config, so birth counts carry no information
   input (48 fewer inputs, smaller shader). Keep the encoder only as field-init (+6% quality, ~2x faster
   fit); could meta-learn the field init instead. Do not expect a score gain from it.
 
-
 ## Colab timing (L4 vs local MPS), infra: scripts/colab_job.sh
 What changed: only added scripts/colab_job.sh (no model/training logic). VM: Colab L4 (22 GB), torch 2.14 cu130.
 Command (per batch size b in 12 32 64, 60 steps, one run each, so n=1 per cell; start/stop timing noise unquantified):
@@ -304,257 +302,6 @@ chamfer, a noisy selector. A cleaner retest would save the last-step ckpt, or se
 and use several training seeds. Not worth more compute until the real headroom items (twoblobs coverage, volume vs
 surface) are attacked, since neither fitted nor oracle fields fix them.
 
-
-## C3. Broader, on-the-fly training data (v5_C3*) — NEGATIVE: all variants worse than v4_ptsG
-
-**What changed.** New `src/mitosis_nca/shapes3d_broad.py`: 5 generic randomised families, numpy only, ~5-10 ms/shape
-(multi: 2-4 DISCONNECTED spheres/ellipsoids/boxes/capsules with random gaps 0.08-0.45; slab: thin plate or disc with
-0-3 random holes, 0-2 edge notches, optional bend, random pose; shell: hollow primitive with random wall and opening;
-tube: radius 0.07-0.15 along a Catmull-Rom spline through 4-6 iid-uniform control points, optional branch;
-csg: union of 2-4 primitives minus 1-2). Volume targets or boundary-band (surface) targets (FPS of inside points that
-have an outside neighbour within 0.035). train_3d.py flags (defaults reproduce old behaviour, same RNG stream):
-`--broad-frac`, `--online-data` (fresh batch every step, background thread, own RNG), `--n-val-broad` (extra 12 broad
-val shapes, own stream; half surface), `--bench-guard`, `--no-select-best`. `--surface-frac` now also applies to broad shapes.
-Gen cost: 0.9 s per batch of 12 on the Colab VM CPU (0.3 s locally), fully hidden behind the 1.9 s/step (wait total 0.06 s / 800 steps).
-
-**Why the bench stays honest.** No bench shape or generator is hand-coded: tubes use iid control points (no helix / knot),
-plates use random rectangles/discs (no letter E, no fixed hole), multi uses random primitives and gaps (not the fixed
-two spheres), shells have no handle. But "random family" is not the same as "no near-duplicate" (a generic multi-blob CAN
-land on two spheres; a plate on a plate with a hole), so I measured it: `scripts/check_overlap.py` = PCA-aligned chamfer
-(best of 8 sign flips) between each bench input and 1500 samples per family, in units of the bench shape's own noise
-floor (distance to a fresh 256-pt redraw of itself). Nearest sample / floor, before any guard: plate_hole vs slab 1.03,
-twoblobs vs multi 0.93, mug vs shell 0.82, torus vs OLD family 0.92 (pre-existing; family 2 contains full tori), helix vs
-shell 0.94-1.12 (noisy), others 1.1-2.5. So yes, near-duplicates of twoblobs / plate_hole / mug are reachable. Fix:
-`BenchGuard` (training-time rejection of any broad shape within 1.15x floor of ANY bench shape; rejected 20% of broad
-draws in the runs: 1488/7303; per family: shell 55%, csg 31%, slab 9%, multi 7%, tube 0.3%). Old 5 families are NOT
-guarded (keeps the control comparable; 9.7% of them are within 1.15x of some bench shape, e.g. torus, a pre-existing
-leak that also holds for v4_ptsG). Caveat: this is a chamfer-proximity check, not a proof; a model could still learn
-"thin plate with a hole" as a concept, which is the intended generalisation.
-
-**Runs (Colab L4, 800 steps, from runs/v4_ptsG/model.pt, ~25 min each, seed 42).** Flags = v4_ptsG config (batch 12, t-grow 45,
-lr 1e-4, fire-rate 1, max-births-train 12, dna-noise .08, enc-lr-factor 0, deep-supervision, saturation .05, rotate, val-every 100,
-repel .11, chemotaxis .15, point-field, ot 1.0) plus the data flags below; `scripts/colab_job.sh start -s mnca-c3a -r <run> -i runs/v4_ptsG/model.pt -- python scripts/train_3d.py --run-name <run> --steps 800 <flags>`:
-- v5_C3: `--broad-frac 0.6 --surface-frac 0.35 --online-data --n-val-broad 12 --bench-guard 1.15`; val-selected checkpoint.
-- v5_C3last: same, `--no-select-best` (final step).
-- v5_C3lowbroad: broad-frac 0.25, surface-frac 0.25 (ptsG value), last step. v5_C3lowlr: as C3last with lr 3e-5, last step.
-- Planned v5_C3long (2000 steps, T4 session) was lost: the Colab runtime vanished after ~35 min (colab pruned it). Not rerun,
-  since val/bench get WORSE with steps here (below).
-Bench: `.venv/bin/python scripts/bench.py --ckpt runs/<run>/model.pt --seeds 3 --out runs/bench/<run>.json` locally on MPS.
-(The end-of-training bench inside train_3d.py with --point-field uses the oracle PointCloudField, not the fit pipeline, so
-its numbers, e.g. C3 twoblobs 2.2x, are not comparable to these.) Val-selection: the val set now includes 12 broad shapes, and the
-saved C3 checkpoint is the step-100 state (val 0.0456 vs init 0.0460; later val 0.0525, 0.067, ... 0.0925), i.e. nearly the init.
-
-chamfer / floor (mean ± std over 3 fit seeds; std is fit noise only, one training run each):
-| shape | v4_ptsG | v5_C1ctrl | C3 (val-sel) | C3last | C3lowbroad | C3lowlr |
-|:--|:-:|:-:|:-:|:-:|:-:|:-:|
-| bunny | 1.63 ± 0.02 | 1.65 ± 0.03 | 1.72 ± 0.02 | 2.18 ± 0.03 | 1.75 ± 0.04 | 1.89 ± 0.07 |
-| teapot | 1.50 ± 0.01 | 1.51 ± 0.04 | 1.60 ± 0.03 | 2.21 ± 0.04 | 1.63 ± 0.02 | 1.75 ± 0.01 |
-| starfish3d | 1.01 ± 0.01 | 1.04 ± 0.00 | 1.02 ± 0.00 | 1.19 ± 0.01 | 1.08 ± 0.01 | 1.09 ± 0.01 |
-| torus | 1.16 ± 0.01 | 1.16 ± 0.02 | 1.17 ± 0.00 | 1.36 ± 0.04 | 1.28 ± 0.01 | 1.30 ± 0.02 |
-| helix | 1.09 ± 0.01 | 1.14 ± 0.03 | 1.15 ± 0.02 | 1.73 ± 0.15 | 1.11 ± 0.01 | 1.30 ± 0.05 |
-| trefoil | 1.14 ± 0.01 | 1.20 ± 0.03 | 1.18 ± 0.00 | 1.53 ± 0.01 | 1.21 ± 0.02 | 1.29 ± 0.02 |
-| mug | 1.04 ± 0.01 | 1.04 ± 0.00 | 1.09 ± 0.05 | 1.26 ± 0.05 | 1.12 ± 0.02 | 1.15 ± 0.03 |
-| letterE | 1.39 ± 0.02 | 1.37 ± 0.04 | 1.42 ± 0.01 | 1.59 ± 0.02 | 1.65 ± 0.02 | 1.56 ± 0.05 |
-| twoblobs | 4.20 ± 0.13 | 4.23 ± 0.04 | 4.26 ± 0.12 | 3.79 ± 0.05 | 4.38 ± 0.03 | 4.24 ± 0.18 |
-| plate_hole | 1.10 ± 0.02 | 1.10 ± 0.02 | 1.12 ± 0.02 | 1.45 ± 0.01 | 1.35 ± 0.02 | 1.29 ± 0.02 |
-| **mean all** | 1.528 ± 0.019 | 1.543 ± 0.003 | 1.573 ± 0.016 | 1.829 ± 0.014 | 1.657 ± 0.004 | 1.686 ± 0.009 |
-
-| (mean over 10 shapes) | v4_ptsG | v5_C1ctrl | C3 | C3last | C3lowbroad | C3lowlr |
-|:--|:-:|:-:|:-:|:-:|:-:|:-:|
-| chamfer | 0.0544 | 0.0550 | 0.0559 | 0.0654 | 0.0588 | 0.0601 |
-| outside fraction | 0.276 | 0.284 | 0.290 | 0.336 | 0.282 | 0.315 |
-| regrow chamfer | 0.0546 | 0.0499 | 0.0564 | 0.0670 | 0.0588 | 0.0606 |
-
-**Verdict: negative.** Broader data does not help the shipped-pipeline bench; every variant is at best level with v4_ptsG
-and the more it trains on it the worse it gets (mean 1.53 -> 1.57 (near-init) -> 1.66-1.69 (low broad / low lr) -> 1.83).
-- The one targeted gain: twoblobs 4.20 -> 3.79 only for C3last (outside rises 0.22 -> 0.42, i.e. more cells off-shape), and not
-  in the gentler runs (4.2-4.4). Controls (ptsG 4.20, ctrl 4.23) are within 0.04, so 3.79 is real vs fit noise but costs +0.3 elsewhere.
-- bunny/teapot (surface) did NOT improve with a larger surface fraction (1.63 -> 1.72/2.18 for C3/C3last); letterE and
-  plate_hole (thin plates, the target of the slab family) got worse (1.39 -> 1.42-1.65; 1.10 -> 1.12-1.45).
-- C3 (val-selected, ~init) differs from v4_ptsG by +0.045 mean chamfer/floor: about 2-3x the seed noise (0.02) but only 1
-  training run each, and the plain control is +0.015, so call C3 "no gain, maybe slightly worse".
-- Likely cause (hypothesis, not tested): training uses the oracle PointCloudField, so thin plates and disconnected blobs are
-  "solved" by field following in training, while the browser pipeline sees a fitted DNAField that is blurry exactly there
-  (see B3: fit0/fit100 fields are the failure). Broader data under the same train/test field mismatch mostly adds noise
-  (training loss ch1 rises 0.03 -> 0.07-0.08 on the broad mix vs 0.025-0.045 for the control). C1 (train on fitted fields) is the
-  prerequisite; retry broad data on top of C1.
-- Infra works and is reusable: online generation is free (hidden), `--bench-guard` and `scripts/check_overlap.py` can stay.
-
-## C6. Long-range attraction (eval-only on v4_ptsG), branch exp/v5-c6-long-range-chemotaxis
-
-**What changed:** src/mitosis_nca/model.py, two opt-in terms (default 0 = off, identical numerics; stored in
-checkpoint config via train_3d.py flags --lr-chemo/--fill-attract/--fill-rho, bench.py reads them):
-- (a) `lr_chemo`: multi-scale chemotaxis, same (f(+R)-f(-R))*(1-f0) stencil at R = 0.3, 0.6 (12 extra field evals/cell).
-- (b) `fill_attract`: each step sample `fill_k` uniform points in [-1,1]^3, weight_k = relu(field occupancy_k - min(1,
-  cell density_k / fill_rho)) (density = sum of Gaussians, sigma 0.12, over living cells), every cell drifts by
-  fill_attract * mean_k(weight_k * unit vector to point k). Optional `fill_gate` scales by (1 - own occupancy).
-bench.py flags: --lr-chemo --fill-attract --fill-rho --fill-k --fill-gate (applied at inference; recorded in opts).
-No training, no Colab used. Checkpoint runs/v4_ptsG/model.pt, bench 3 seeds, MPS, files runs/bench/v5_C6_*.json.
-Base reproduces the v4_ptsG baseline exactly (1.528).
-
-Commands: `.venv/bin/python scripts/bench.py --seeds 3 [--lr-chemo X | --fill-attract X --fill-rho R --fill-k K] --out runs/bench/v5_C6_<cfg>.json`
-
-### chamfer/floor per shape (3 seeds; fill rows use K=128 except f02/f05/f15 with K=32)
-| cfg | mean | outside | regrow | bunny | teapot | starfish | torus | helix | trefoil | mug | letterE | twoblobs | plate_hole |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| base (v4_ptsG) | 1.528 | 0.276 | 0.0546 | 1.63 | 1.50 | 1.01 | 1.16 | 1.09 | 1.14 | 1.04 | 1.39 | 4.20 | 1.10 |
-| (a) lr_chemo 0.05 | 1.581 | 0.279 | 0.0562 | 1.68 | 1.55 | 1.02 | 1.20 | 1.11 | 1.26 | 1.11 | 1.45 | 4.32 | 1.12 |
-| (a) lr_chemo 0.15 | 1.654 | 0.299 | 0.0620 | 1.82 | 1.70 | 1.04 | 1.27 | 1.53 | 1.64 | 1.32 | 1.51 | 3.54 | 1.17 |
-| (a) lr_chemo 0.40 | 2.084 | 0.322 | 0.0755 | 2.36 | 2.08 | 1.11 | 1.49 | 2.19 | 2.84 | 1.76 | 1.58 | 4.14 | 1.29 |
-| (b) K32 s0.02 | 1.531 | 0.280 | 0.0547 | 1.63 | 1.51 | 1.01 | 1.16 | 1.10 | 1.14 | 1.04 | 1.41 | 4.21 | 1.10 |
-| (b) K32 s0.05 | 1.529 | 0.278 | 0.0546 | 1.62 | 1.51 | 1.01 | 1.16 | 1.10 | 1.15 | 1.04 | 1.41 | 4.18 | 1.11 |
-| (b) K32 s0.15 | 1.521 | 0.283 | 0.0547 | 1.62 | 1.50 | 1.01 | 1.16 | 1.12 | 1.15 | 1.04 | 1.41 | 4.09 | 1.09 |
-| (b) K128 s1 rho3 | 1.403 | 0.292 | 0.0544 | 1.62 | 1.51 | 1.00 | 1.18 | 1.08 | 1.15 | 1.10 | 1.43 | 2.84 | 1.11 |
-| (b) K128 s1.5 rho3 | 1.315 | 0.291 | 0.0494 | 1.63 | 1.50 | 1.01 | 1.21 | 1.10 | 1.16 | 1.10 | 1.42 | 1.91 | 1.11 |
-| **(b) K128 s1.5 rho1.5** | **1.309** | 0.293 | 0.0499 | 1.63 | 1.50 | 1.01 | 1.16 | 1.08 | 1.16 | 1.08 | 1.41 | 1.96 | 1.10 |
-| (b) K128 s3 rho1.5 | 1.274 | 0.290 | 0.0463 | 1.61 | 1.51 | 1.01 | 1.18 | 1.09 | 1.17 | 1.15 | 1.40 | 1.50 | 1.11 |
-| (b) K128 s3 rho0.75 | 1.278 | 0.286 | 0.0464 | 1.63 | 1.51 | 1.02 | 1.19 | 1.07 | 1.16 | 1.17 | 1.40 | 1.53 | 1.11 |
-
-(Config names in the json files: v5_C6_{base,lr05,lr15,lr40,f02,f05,f15}, v5_C6_fk128_{s1_r3,s1.5_r3,s1.5_r1.5,s3_r1.5,s3_r0.75}.)
-Per-shape seed std is ~0.0005-0.001 chamfer (0.02-0.03 in x-floor units); twoblobs under fill has a large std
-(0.003-0.01 chamfer, up to 0.024 over 8 seeds) because only a handful of cells reach blob 2. Floors/others in earlier tables.
-Gate variant (fill_gate 1, s3/s6 rho1.5, 2 seeds, 5 shapes): no better; mug 1.10-1.15, twoblobs 3.91 at s3, 1.56 at s6.
-8-seed recheck of the recommended config (mug/trefoil/torus/twoblobs/helix), base -> fill K128 s1.5 rho1.5:
-mug 0.0548+-0.0010 -> 0.0571+-0.0013 (+4%, ~2 sigma, small but real), trefoil 0.0425 -> 0.0433 (+0.0008, ~1 sigma, noise),
-torus 0.0617 -> 0.0628 (+-0.0027, noise), helix 0.0451 -> 0.0450, twoblobs 0.1344+-0.0041 -> 0.0678+-0.0240 (4.26x -> 2.15x).
-
-Render: docs/media/v5/twoblobs_fill_attract.png (seed 0: base 0.127 / fill s1.5 0.058 / fill s3 0.044). The gain is only a
-handful of cells (2-8 of 256) that reach the second blob, enough to cut the target->cell (r2c 0.225 -> 0.07-0.09) term;
-the blob stays mostly empty and the first blob is slightly shifted toward it.
-
-**Verdict:** (a) multi-scale chemotaxis **fails**: every shape gets worse (lr 0.05: +3.5% mean; 0.15 / 0.4 much worse),
-twoblobs barely moves (the extra probes also pull cells off the shapes). (b) attraction to under-filled tissue **works as
-an eval-only change**: mean chamfer/floor 1.528 -> 1.31 (s1.5, rho 1.5), 1.27 at s3 (twoblobs 4.2x -> 1.5-2.0x),
-bunny/teapot/starfish/helix/plate_hole/letterE unchanged within noise, regrow mean 0.0546 -> 0.0499 (0.0463 at s3), outside
-fraction +0.017. Costs: mug +4% at s1.5 (+10-13% at s3), torus/trefoil +~1-3%, so s3 breaks "no shape hurt"; recommended
-config K128 s1.5 rho1.5 hurts only mug by ~2 sigma. K=32 does nothing (too few points land in blob 2: the second blob is ~2.6% of the box).
-Not tried: fine-tune with the term on (no config was "close"; the eval-only mean already moved 14%, and a fine-tune might also
-remove the mug regression, worth one Colab run next). Control v5_C1ctrl exists (1.54), same as v4_ptsG within noise.
-**Browser cost:** (a) 12 more DNAField MLP evals per cell per step (3x the 7 existing stencil evals), a drop-in to sim.ts;
-(b) K=128 field evals per step (shared by all cells: about as costly as 18 cells' stencils) plus a K x N density pass
-(a reduction over cells: separate compute pass writing K weights) and N x K read in the cell pass, plus a per-step PRNG for the
-points; cheap in total but needs a new WGSL pass and a cell-count-independent random source; also nondeterministic unless seeded.
-
-## C6b. Fine-tune with fill_attract ON (v4_ptsG init), branch exp/v5-c6-long-range-chemotaxis
-
-**What changed:** scripts/train_3d.py: new config fields `fill_k` (32), `fill_gate` (0.0), `save_every` (saves current, not
-best-val, weights to model_step<N>.pt). fill_k/fill_gate are passed to MitosisNCA for rollouts (same physics as eval)
-and stored in the checkpoint config (bench.load_models already reads them). Best-val selection returned step 100 (almost the
-init, max |dW| 0.004) in both runs, so model.pt is NOT used; all numbers are from the step checkpoints.
-Two Colab runs (L4 / T4), 600 steps, v4_ptsG recipe (batch 12, lr 1e-4, t_grow 45, fire 1.0, deep-sup, rotate, surface 0.25,
-point-field, OT 1.0, dna-noise 0.08, enc-lr-factor 0, repel 0.11, chemotaxis 0.15), plus fill K=128, rho 1.5:
-`python scripts/train_3d.py --init-from runs/v4_ptsG/model.pt --steps 600 --batch-size 12 --lr 1e-4 --t-grow 45 --t-regrow 24 --fire-rate 1.0 --max-births-train 12 --dna-noise 0.08 --enc-lr-factor 0.0 --deep-supervision --saturation-weight 0.05 --rotate-augment --surface-frac 0.25 --val-every 100 --repel-r 0.11 --chemotaxis 0.15 --point-field --ot-weight 1.0 --val-steps 90 --bench-seeds 0 --save-every 150 --fill-k 128 --fill-rho 1.5 --fill-attract {1.5|3.0} --run-name v5_C6ft{15|30}` via scripts/colab_job.sh (sessions stopped).
-Bench: `.venv/bin/python scripts/bench.py --ckpt runs/<run>/model_step<N>.pt --seeds 3 --out runs/bench/<run>_s<N>.json` (MPS; fill
-physics read from the checkpoint config). Control column v5_C1ctrl = another agent's plain fine-tune (selected ckpt).
-
-### chamfer/floor, 3 seeds
-| cfg | mean | outside | regrow | bunny | teapot | starfish | torus | helix | trefoil | mug | letterE | twoblobs | plate_hole |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| v4_ptsG | 1.528 | 0.276 | 0.0546 | 1.63 | 1.50 | 1.01 | 1.16 | 1.09 | 1.14 | 1.04 | 1.39 | 4.20 | 1.10 |
-| v5_C1ctrl (plain ft) | 1.543 | 0.284 | 0.0499 | 1.65 | 1.51 | 1.04 | 1.16 | 1.14 | 1.20 | 1.04 | 1.37 | 4.23 | 1.10 |
-| eval-only fill s1.5 | 1.309 | 0.293 | 0.0499 | 1.63 | 1.50 | 1.01 | 1.16 | 1.08 | 1.16 | 1.08 | 1.41 | 1.96 | 1.10 |
-| eval-only fill s3 | 1.274 | 0.290 | 0.0463 | 1.61 | 1.51 | 1.01 | 1.18 | 1.09 | 1.17 | 1.15 | 1.40 | 1.50 | 1.11 |
-| ft15 step150 | 1.308 | 0.298 | 0.0480 | 1.64 | 1.49 | 1.02 | 1.18 | 1.11 | 1.17 | 1.05 | 1.44 | 1.88 | 1.11 |
-| ft15 step300 | 1.431 | 0.301 | 0.0520 | 1.70 | 1.49 | 1.06 | 1.24 | 1.12 | 1.20 | 1.06 | 1.50 | 2.75 | 1.19 |
-| ft15 step450 | 1.397 | 0.304 | 0.0495 | 1.73 | 1.52 | 1.09 | 1.29 | 1.14 | 1.20 | 1.05 | 1.49 | 2.26 | 1.19 |
-| ft15 step600 | 1.357 | 0.315 | 0.0521 | 1.76 | 1.52 | 1.07 | 1.24 | 1.14 | 1.21 | 1.02 | 1.54 | 1.91 | 1.16 |
-| ft30 step150 | 1.302 | 0.296 | 0.0467 | 1.65 | 1.49 | 1.03 | 1.19 | 1.10 | 1.19 | 1.19 | 1.36 | 1.71 | 1.11 |
-| ft30 step300 | 1.299 | 0.291 | 0.0470 | 1.72 | 1.52 | 1.06 | 1.16 | 1.14 | 1.17 | 1.19 | 1.35 | 1.60 | 1.08 |
-| ft30 step450 | 1.301 | 0.291 | 0.0468 | 1.68 | 1.56 | 1.03 | 1.19 | 1.13 | 1.15 | 1.19 | 1.41 | 1.63 | 1.05 |
-| ft30 step600 | 1.292 | 0.293 | 0.0466 | 1.67 | 1.55 | 1.03 | 1.18 | 1.12 | 1.15 | 1.19 | 1.37 | 1.58 | 1.08 |
-
-### 8 seeds (runs/bench/v5_C6{ctl8,eval15_8,ft15_s150_8,ft30_s600_8}.json)
-| cfg | mean | outside | regrow | mug | letterE | twoblobs | torus | trefoil | bunny |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| v4_ptsG | 1.537 | 0.275 | 0.0548 | 1.04+-0.02 | 1.41+-0.03 | 4.26+-0.13 | 1.17+-0.01 | 1.15+-0.02 | 1.65+-0.03 |
-| eval-only fill s1.5 | 1.335 | 0.289 | 0.0512 | 1.09+-0.03 | 1.42+-0.03 | 2.15+-0.76 | 1.19+-0.05 | 1.17+-0.02 | 1.64+-0.03 |
-| ft15 step150 | 1.317 | 0.297 | 0.0511 | 1.05+-0.03 | 1.45+-0.03 | 1.92+-0.18 | 1.20+-0.04 | 1.18+-0.02 | 1.65+-0.02 |
-| ft30 step600 | 1.296 | 0.290 | 0.0467 | 1.19+-0.02 | 1.38+-0.04 | 1.58+-0.09 | 1.21+-0.03 | 1.16+-0.02 | 1.67+-0.02 |
-
-**Verdict: no real gain from fine-tuning.** (1) Fine-tune at strength 1.5 does not beat eval-only: step150 equals it
-(1.308 vs 1.309), later steps get worse (step300 1.43) as torus/letterE/plate_hole/bunny degrade; val chamfer also rose
-0.0206 -> 0.0241. (2) Strength 3: 1.292-1.302 vs eval-only 1.274, i.e. the NCA did not adapt; mug stays +15-19% (1.04 -> 1.19,
-far outside noise) at every checkpoint, so training did not remove the mug cost. (3) Gains over v4_ptsG are almost all twoblobs
-(4.2x -> 1.6-1.9x); other shapes are flat or slightly worse (ft15_s150 torus/trefoil/letterE +0.03-0.04 = 1-2 sigma, so
-borderline). 8-seed: ft15_s150 1.317 vs eval-only s1.5 1.335 is within noise (twoblobs eval-only std 0.76). One training run
-per config, no training-seed repeats, so small differences are not resolved. Best "hurts nothing beyond noise": ft15 step150 or
-eval-only s1.5 (mug +4%); neither is a clear improvement over the other, and ft15 step150 is nearly the init (just 150 steps).
-Render (docs/media/v5/c6_finetune_fill.png): the twoblobs gain is only ~4-5 stray cells reaching blob 2 (no real filling of it);
-mug/letterE look the same except ft30 mug cavity a bit more ragged. Recommendation: keep fill_attract eval-only (s1.5, rho 1.5, K128)
-if used at all; do not spend more compute on fine-tuning it. No control for this exact recipe without fill was run (v5_C1ctrl
-is a different recipe: 800 steps, selected ckpt).
-
-## C7. Point-cloud field in the browser (eval-only on v4_ptsG), branch exp/v5-c7-pointcloud-field-in-browser
-
-**What changed:** bench.py `--field-mode points|oracle|fit` + `--pc-radius/--pc-width`; PointCloudField built from the SAME
-256 input points the browser gets, z from the encoder, NO genome fit (`points`). `oracle` = PointCloudField on the dense
-8192-pt reference (upper bound, NOT shippable). scripts/render_field.py renders ref / fitted / pointcloud (docs/media/v5/c7_*.png).
-Merged exp/v5-c6-long-range-chemotaxis first (fill flags). No training; model v4_ptsG; local MPS.
-The rollout with no fit is deterministic at fire 1, so seed std is exactly 0 for pointcloud (8 seeds = 1 run); only the fitted
-baseline has seed variance (per-shape std 0.0004-0.004 chamfer, mean-over-shapes norm chamfer 1.528 (3 seeds) vs 1.537 (8)).
-The differences below are therefore deterministic, but they are per-SHAPE effects on 10 shapes (see per-shape swings), and this
-bench is also the test set: the sweep was kept to 12 (radius, width) points and the choice below is by mean over all 10 shapes.
-
-Commands: `.venv/bin/python scripts/bench.py --seeds 3 --field-mode points [--pc-radius R --pc-width W] [--seed-mode centroid]
-[--fill-attract 1.5 --fill-k 128 --fill-rho 1.5] --out runs/bench/v5_C7_<name>.json`; baseline `--seeds 8 --out runs/bench/v5_C7_fit8.json`.
-
-### Radius/width sweep (field = 256 input points; mean over 10 shapes; norm = chamfer/floor)
-| radius \ width | 0.03 | 0.05 | 0.08 | 0.12 | 0.2 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| 0.07 | 1.580 | 1.306 | 1.249 | 1.308 | 1.482 |
-| 0.095 (training value) | 1.505 | **1.466** | 1.249 | 1.318 | - |
-| 0.12 | 1.491 | 1.482 | 1.247 | - | - |
-
-Fitted field baseline: 1.537 (8 seeds), 1.528 (3). Training-default pointcloud (0.095/0.05): 1.466. Reference: v5_C1ctrl 1.543.
-WARNING: the w 0.08 jump (1.47 -> 1.25) is almost entirely twoblobs (3.91 -> 1.40): a wider field lets a trickle (~14 cells) cross
-the gap to blob 2. Excluding twoblobs, w 0.08 is 1.232, i.e. same as fitted (1.234) and worse than w 0.05 (1.195). Do not read it as a general gain.
-
-### Headline (mean over 10 shapes, chamfer/floor; outside fraction; regrow chamfer)
-| config | norm all | norm w/o twoblobs | outside | regrow chamfer | seeds |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| v4_ptsG fitted (browser today) | 1.537 | 1.234 | 0.275 | 0.0548 | 8 |
-| v5_C1ctrl (other agent) | 1.543 | - | 0.284 | 0.0499 | 3 |
-| pointcloud 256 pts, r.095 w.05 | 1.466 | 1.195 | 0.262 | 0.0538 | 8 (det.) |
-| pointcloud 256 pts, r.095 w.08 | 1.249 | 1.232 | 0.303 | 0.0469 | 8 (det.) |
-| ORACLE dense ref, r.095 w.05 | 1.397 | 1.117 | 0.254 | 0.0506 | 3 |
-| ORACLE dense ref, r.095 w.08 | 1.186 | 1.165 | 0.291 | 0.0440 | 3 |
-| fitted + fill (1.5/k128/rho1.5) | 1.309 | 1.237 | 0.293 | 0.0499 | 3 |
-| pointcloud w.05 + fill | **1.227** | 1.192 | 0.266 | 0.0457 | 3 |
-| pointcloud w.08 + fill | 1.282 | 1.281 | 0.317 | 0.0486 | 3 |
-| pointcloud w.05 + centroid seed | 1.490 | 1.203 | 0.263 | 0.0539 | 3 |
-| pointcloud w.08 + centroid seed | 1.240 | 1.225 | 0.291 | 0.0470 | 3 |
-| pointcloud w.08 + fill + centroid | 1.283 | 1.278 | 0.311 | 0.0486 | 3 |
-| fitted + centroid / fitted + fill + centroid | 1.524 / 1.300 | 1.253 / 1.242 | 0.292 / 0.286 | 0.0550 / 0.0494 | 3 |
-
-### Per-shape chamfer/floor
-| shape | fitted (8 seeds, ± std) | pc w.05 | pc w.08 | oracle w.08 | pc w.05 + fill |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| bunny | 1.65 ± 0.03 | 1.44 | 1.47 | 1.46 | 1.44 |
-| teapot | 1.51 ± 0.04 | 1.39 | 1.42 | 1.41 | 1.39 |
-| starfish3d | 1.02 ± 0.01 | 1.06 | 1.09 | 1.01 | 1.06 |
-| torus | 1.17 ± 0.01 | 1.28 | 1.27 | 1.12 | 1.23 |
-| helix | 1.08 ± 0.02 | 1.10 | 1.15 | 1.12 | 1.09 |
-| trefoil | 1.15 ± 0.02 | 1.05 | 1.08 | 1.03 | 1.05 |
-| mug | 1.04 ± 0.02 | 1.16 | 1.17 | 0.99 | 1.18 |
-| letterE | 1.41 ± 0.03 | 1.24 | 1.32 | 1.33 | 1.23 |
-| twoblobs | 4.26 ± 0.13 | 3.91 | 1.40 | 1.38 | 1.54 |
-| plate_hole | 1.08 ± 0.02 | 1.04 | 1.11 | 1.01 | 1.05 |
-
-### Renders (docs/media/v5/c7_{torus,helix,letterE,bunny,twoblobs}.png; fitted | pc w.05 | pc w.08)
-Stranded clusters are NOT gone. Torus: both pointcloud columns still leave scattered cells inside the hole (2-3 stray cells at the
-centre, many cells off the ring) and look more diffuse than fitted (norm 1.28 vs 1.17 = worse). Helix: similar, a bit looser, cells
-spill off the tube. letterE: pointcloud fills the bars/gaps better (1.24 vs 1.41), visibly neater at w.05. bunny: still a blob (surface
-reference vs volume filling; 1.44 vs 1.65). twoblobs: blob 2 empty at w.05; at w.08 a thin cluster of ~14 cells reaches it.
-Cause: the field is now accurate, but the NCA (trained on this field at r.095/w.05) is limited by transport/stranding, not field quality;
-the oracle (perfect dense field) only reaches 1.40 (w.05) / 1.19 (w.08), so the field accounts for at most ~0.14 of the 0.54 above floor.
-
-### Verdict
-- Pointcloud-from-256-points (default r.095 w.05) beats the fitted field modestly: 1.466 vs 1.537 (-0.07), mostly bunny/teapot/letterE/trefoil/twoblobs, hurting torus/mug/starfish by 0.06-0.12. Not a clear win per shape; shape-level swings exceed the mean gain.
-- It removes the 600-step fit entirely (browser latency, determinism) at no loss on the headline, which is the main reason to ship it. Regrow is the same (0.0538 vs 0.0548).
-- Best honest combo: pointcloud w.05 + fill_attract: 1.227 vs fitted + fill 1.309 (3 seeds each; fitted+fill is C6's recommendation). Regrow chamfer 0.0457 vs 0.0499.
-- Width 0.08: only a twoblobs effect, do not tune width on this bench. Centroid seeding: no effect (+/-0.01).
-- The oracle gap (1.40 vs 1.47 for w.05) shows the field is not the main bottleneck; remaining error is cell transport (stranding), which needs NCA dynamics/training changes.
-
 ## C2. Cell death (apoptosis) — negative result
 
 **What changed.** `MitosisNCA(death_p, death_k, death_logit)` (default off; stored in the checkpoint config,
@@ -639,6 +386,81 @@ Sanity (pointfield, 90 steps, v4 weights, death_p 0.2/0.4): letterE 6/21 deaths,
   type (death_p, death_k), scripts/export_web.py lines 57-58 (write death_p/death_k from checkpoint meta).
 - Learned head variant would additionally need death_head weights appended to the weights.bin layout and the
   export (scripts/export_web.py) plus the last-layer read in the cell shader.
+
+## C3. Broader, on-the-fly training data (v5_C3*) — NEGATIVE: all variants worse than v4_ptsG
+
+**What changed.** New `src/mitosis_nca/shapes3d_broad.py`: 5 generic randomised families, numpy only, ~5-10 ms/shape
+(multi: 2-4 DISCONNECTED spheres/ellipsoids/boxes/capsules with random gaps 0.08-0.45; slab: thin plate or disc with
+0-3 random holes, 0-2 edge notches, optional bend, random pose; shell: hollow primitive with random wall and opening;
+tube: radius 0.07-0.15 along a Catmull-Rom spline through 4-6 iid-uniform control points, optional branch;
+csg: union of 2-4 primitives minus 1-2). Volume targets or boundary-band (surface) targets (FPS of inside points that
+have an outside neighbour within 0.035). train_3d.py flags (defaults reproduce old behaviour, same RNG stream):
+`--broad-frac`, `--online-data` (fresh batch every step, background thread, own RNG), `--n-val-broad` (extra 12 broad
+val shapes, own stream; half surface), `--bench-guard`, `--no-select-best`. `--surface-frac` now also applies to broad shapes.
+Gen cost: 0.9 s per batch of 12 on the Colab VM CPU (0.3 s locally), fully hidden behind the 1.9 s/step (wait total 0.06 s / 800 steps).
+
+**Why the bench stays honest.** No bench shape or generator is hand-coded: tubes use iid control points (no helix / knot),
+plates use random rectangles/discs (no letter E, no fixed hole), multi uses random primitives and gaps (not the fixed
+two spheres), shells have no handle. But "random family" is not the same as "no near-duplicate" (a generic multi-blob CAN
+land on two spheres; a plate on a plate with a hole), so I measured it: `scripts/check_overlap.py` = PCA-aligned chamfer
+(best of 8 sign flips) between each bench input and 1500 samples per family, in units of the bench shape's own noise
+floor (distance to a fresh 256-pt redraw of itself). Nearest sample / floor, before any guard: plate_hole vs slab 1.03,
+twoblobs vs multi 0.93, mug vs shell 0.82, torus vs OLD family 0.92 (pre-existing; family 2 contains full tori), helix vs
+shell 0.94-1.12 (noisy), others 1.1-2.5. So yes, near-duplicates of twoblobs / plate_hole / mug are reachable. Fix:
+`BenchGuard` (training-time rejection of any broad shape within 1.15x floor of ANY bench shape; rejected 20% of broad
+draws in the runs: 1488/7303; per family: shell 55%, csg 31%, slab 9%, multi 7%, tube 0.3%). Old 5 families are NOT
+guarded (keeps the control comparable; 9.7% of them are within 1.15x of some bench shape, e.g. torus, a pre-existing
+leak that also holds for v4_ptsG). Caveat: this is a chamfer-proximity check, not a proof; a model could still learn
+"thin plate with a hole" as a concept, which is the intended generalisation.
+
+**Runs (Colab L4, 800 steps, from runs/v4_ptsG/model.pt, ~25 min each, seed 42).** Flags = v4_ptsG config (batch 12, t-grow 45,
+lr 1e-4, fire-rate 1, max-births-train 12, dna-noise .08, enc-lr-factor 0, deep-supervision, saturation .05, rotate, val-every 100,
+repel .11, chemotaxis .15, point-field, ot 1.0) plus the data flags below; `scripts/colab_job.sh start -s mnca-c3a -r <run> -i runs/v4_ptsG/model.pt -- python scripts/train_3d.py --run-name <run> --steps 800 <flags>`:
+- v5_C3: `--broad-frac 0.6 --surface-frac 0.35 --online-data --n-val-broad 12 --bench-guard 1.15`; val-selected checkpoint.
+- v5_C3last: same, `--no-select-best` (final step).
+- v5_C3lowbroad: broad-frac 0.25, surface-frac 0.25 (ptsG value), last step. v5_C3lowlr: as C3last with lr 3e-5, last step.
+- Planned v5_C3long (2000 steps, T4 session) was lost: the Colab runtime vanished after ~35 min (colab pruned it). Not rerun,
+  since val/bench get WORSE with steps here (below).
+Bench: `.venv/bin/python scripts/bench.py --ckpt runs/<run>/model.pt --seeds 3 --out runs/bench/<run>.json` locally on MPS.
+(The end-of-training bench inside train_3d.py with --point-field uses the oracle PointCloudField, not the fit pipeline, so
+its numbers, e.g. C3 twoblobs 2.2x, are not comparable to these.) Val-selection: the val set now includes 12 broad shapes, and the
+saved C3 checkpoint is the step-100 state (val 0.0456 vs init 0.0460; later val 0.0525, 0.067, ... 0.0925), i.e. nearly the init.
+
+chamfer / floor (mean ± std over 3 fit seeds; std is fit noise only, one training run each):
+| shape | v4_ptsG | v5_C1ctrl | C3 (val-sel) | C3last | C3lowbroad | C3lowlr |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|
+| bunny | 1.63 ± 0.02 | 1.65 ± 0.03 | 1.72 ± 0.02 | 2.18 ± 0.03 | 1.75 ± 0.04 | 1.89 ± 0.07 |
+| teapot | 1.50 ± 0.01 | 1.51 ± 0.04 | 1.60 ± 0.03 | 2.21 ± 0.04 | 1.63 ± 0.02 | 1.75 ± 0.01 |
+| starfish3d | 1.01 ± 0.01 | 1.04 ± 0.00 | 1.02 ± 0.00 | 1.19 ± 0.01 | 1.08 ± 0.01 | 1.09 ± 0.01 |
+| torus | 1.16 ± 0.01 | 1.16 ± 0.02 | 1.17 ± 0.00 | 1.36 ± 0.04 | 1.28 ± 0.01 | 1.30 ± 0.02 |
+| helix | 1.09 ± 0.01 | 1.14 ± 0.03 | 1.15 ± 0.02 | 1.73 ± 0.15 | 1.11 ± 0.01 | 1.30 ± 0.05 |
+| trefoil | 1.14 ± 0.01 | 1.20 ± 0.03 | 1.18 ± 0.00 | 1.53 ± 0.01 | 1.21 ± 0.02 | 1.29 ± 0.02 |
+| mug | 1.04 ± 0.01 | 1.04 ± 0.00 | 1.09 ± 0.05 | 1.26 ± 0.05 | 1.12 ± 0.02 | 1.15 ± 0.03 |
+| letterE | 1.39 ± 0.02 | 1.37 ± 0.04 | 1.42 ± 0.01 | 1.59 ± 0.02 | 1.65 ± 0.02 | 1.56 ± 0.05 |
+| twoblobs | 4.20 ± 0.13 | 4.23 ± 0.04 | 4.26 ± 0.12 | 3.79 ± 0.05 | 4.38 ± 0.03 | 4.24 ± 0.18 |
+| plate_hole | 1.10 ± 0.02 | 1.10 ± 0.02 | 1.12 ± 0.02 | 1.45 ± 0.01 | 1.35 ± 0.02 | 1.29 ± 0.02 |
+| **mean all** | 1.528 ± 0.019 | 1.543 ± 0.003 | 1.573 ± 0.016 | 1.829 ± 0.014 | 1.657 ± 0.004 | 1.686 ± 0.009 |
+
+| (mean over 10 shapes) | v4_ptsG | v5_C1ctrl | C3 | C3last | C3lowbroad | C3lowlr |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|
+| chamfer | 0.0544 | 0.0550 | 0.0559 | 0.0654 | 0.0588 | 0.0601 |
+| outside fraction | 0.276 | 0.284 | 0.290 | 0.336 | 0.282 | 0.315 |
+| regrow chamfer | 0.0546 | 0.0499 | 0.0564 | 0.0670 | 0.0588 | 0.0606 |
+
+**Verdict: negative.** Broader data does not help the shipped-pipeline bench; every variant is at best level with v4_ptsG
+and the more it trains on it the worse it gets (mean 1.53 -> 1.57 (near-init) -> 1.66-1.69 (low broad / low lr) -> 1.83).
+- The one targeted gain: twoblobs 4.20 -> 3.79 only for C3last (outside rises 0.22 -> 0.42, i.e. more cells off-shape), and not
+  in the gentler runs (4.2-4.4). Controls (ptsG 4.20, ctrl 4.23) are within 0.04, so 3.79 is real vs fit noise but costs +0.3 elsewhere.
+- bunny/teapot (surface) did NOT improve with a larger surface fraction (1.63 -> 1.72/2.18 for C3/C3last); letterE and
+  plate_hole (thin plates, the target of the slab family) got worse (1.39 -> 1.42-1.65; 1.10 -> 1.12-1.45).
+- C3 (val-selected, ~init) differs from v4_ptsG by +0.045 mean chamfer/floor: about 2-3x the seed noise (0.02) but only 1
+  training run each, and the plain control is +0.015, so call C3 "no gain, maybe slightly worse".
+- Likely cause (hypothesis, not tested): training uses the oracle PointCloudField, so thin plates and disconnected blobs are
+  "solved" by field following in training, while the browser pipeline sees a fitted DNAField that is blurry exactly there
+  (see B3: fit0/fit100 fields are the failure). Broader data under the same train/test field mismatch mostly adds noise
+  (training loss ch1 rises 0.03 -> 0.07-0.08 on the broad mix vs 0.025-0.045 for the control). C1 (train on fitted fields) is the
+  prerequisite; retry broad data on top of C1.
+- Infra works and is reusable: online generation is free (hidden), `--bench-guard` and `scripts/check_overlap.py` can stay.
 
 ## C5. More cells: grow 512 / 1024 instead of 256 (v5_C5_512, v5_C5_1024)
 
@@ -748,7 +570,6 @@ ft1024 0.0523, ctrl 0.0462.
    (lines 226, 232) and the survivors/aliveCount loops use N_SLOTS. Step budget: 12 ticks/s * 90 ticks stays fine with
    scaled births; per tick GPU cost is ~(N/256)^2 (16x at 1024).
 
-
 ## C5b. 1024 cells trained properly (v5_C5_1024long origin seed; v5_C5_1024seed / seed2 seed inside the shape)
 
 **What changed.** train_3d.py: `--lr-min` (cosine to an absolute floor, all param groups scaled together; the old
@@ -814,6 +635,233 @@ not better than 256 apart from twoblobs. Seeding inside the shape (+ train on it
 cell count itself still isn't buying quality (the field radius / 256-point input is the likelier limit, as noted in C5).
 Caveats: single training run each, test-bench checkpoint picking noted above, lr schedule restarts in seed2.
 
+## C6. Long-range attraction (eval-only on v4_ptsG), branch exp/v5-c6-long-range-chemotaxis
+
+**What changed:** src/mitosis_nca/model.py, two opt-in terms (default 0 = off, identical numerics; stored in
+checkpoint config via train_3d.py flags --lr-chemo/--fill-attract/--fill-rho, bench.py reads them):
+- (a) `lr_chemo`: multi-scale chemotaxis, same (f(+R)-f(-R))*(1-f0) stencil at R = 0.3, 0.6 (12 extra field evals/cell).
+- (b) `fill_attract`: each step sample `fill_k` uniform points in [-1,1]^3, weight_k = relu(field occupancy_k - min(1,
+  cell density_k / fill_rho)) (density = sum of Gaussians, sigma 0.12, over living cells), every cell drifts by
+  fill_attract * mean_k(weight_k * unit vector to point k). Optional `fill_gate` scales by (1 - own occupancy).
+bench.py flags: --lr-chemo --fill-attract --fill-rho --fill-k --fill-gate (applied at inference; recorded in opts).
+No training, no Colab used. Checkpoint runs/v4_ptsG/model.pt, bench 3 seeds, MPS, files runs/bench/v5_C6_*.json.
+Base reproduces the v4_ptsG baseline exactly (1.528).
+
+Commands: `.venv/bin/python scripts/bench.py --seeds 3 [--lr-chemo X | --fill-attract X --fill-rho R --fill-k K] --out runs/bench/v5_C6_<cfg>.json`
+
+### chamfer/floor per shape (3 seeds; fill rows use K=128 except f02/f05/f15 with K=32)
+| cfg | mean | outside | regrow | bunny | teapot | starfish | torus | helix | trefoil | mug | letterE | twoblobs | plate_hole |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| base (v4_ptsG) | 1.528 | 0.276 | 0.0546 | 1.63 | 1.50 | 1.01 | 1.16 | 1.09 | 1.14 | 1.04 | 1.39 | 4.20 | 1.10 |
+| (a) lr_chemo 0.05 | 1.581 | 0.279 | 0.0562 | 1.68 | 1.55 | 1.02 | 1.20 | 1.11 | 1.26 | 1.11 | 1.45 | 4.32 | 1.12 |
+| (a) lr_chemo 0.15 | 1.654 | 0.299 | 0.0620 | 1.82 | 1.70 | 1.04 | 1.27 | 1.53 | 1.64 | 1.32 | 1.51 | 3.54 | 1.17 |
+| (a) lr_chemo 0.40 | 2.084 | 0.322 | 0.0755 | 2.36 | 2.08 | 1.11 | 1.49 | 2.19 | 2.84 | 1.76 | 1.58 | 4.14 | 1.29 |
+| (b) K32 s0.02 | 1.531 | 0.280 | 0.0547 | 1.63 | 1.51 | 1.01 | 1.16 | 1.10 | 1.14 | 1.04 | 1.41 | 4.21 | 1.10 |
+| (b) K32 s0.05 | 1.529 | 0.278 | 0.0546 | 1.62 | 1.51 | 1.01 | 1.16 | 1.10 | 1.15 | 1.04 | 1.41 | 4.18 | 1.11 |
+| (b) K32 s0.15 | 1.521 | 0.283 | 0.0547 | 1.62 | 1.50 | 1.01 | 1.16 | 1.12 | 1.15 | 1.04 | 1.41 | 4.09 | 1.09 |
+| (b) K128 s1 rho3 | 1.403 | 0.292 | 0.0544 | 1.62 | 1.51 | 1.00 | 1.18 | 1.08 | 1.15 | 1.10 | 1.43 | 2.84 | 1.11 |
+| (b) K128 s1.5 rho3 | 1.315 | 0.291 | 0.0494 | 1.63 | 1.50 | 1.01 | 1.21 | 1.10 | 1.16 | 1.10 | 1.42 | 1.91 | 1.11 |
+| **(b) K128 s1.5 rho1.5** | **1.309** | 0.293 | 0.0499 | 1.63 | 1.50 | 1.01 | 1.16 | 1.08 | 1.16 | 1.08 | 1.41 | 1.96 | 1.10 |
+| (b) K128 s3 rho1.5 | 1.274 | 0.290 | 0.0463 | 1.61 | 1.51 | 1.01 | 1.18 | 1.09 | 1.17 | 1.15 | 1.40 | 1.50 | 1.11 |
+| (b) K128 s3 rho0.75 | 1.278 | 0.286 | 0.0464 | 1.63 | 1.51 | 1.02 | 1.19 | 1.07 | 1.16 | 1.17 | 1.40 | 1.53 | 1.11 |
+
+(Config names in the json files: v5_C6_{base,lr05,lr15,lr40,f02,f05,f15}, v5_C6_fk128_{s1_r3,s1.5_r3,s1.5_r1.5,s3_r1.5,s3_r0.75}.)
+Per-shape seed std is ~0.0005-0.001 chamfer (0.02-0.03 in x-floor units); twoblobs under fill has a large std
+(0.003-0.01 chamfer, up to 0.024 over 8 seeds) because only a handful of cells reach blob 2. Floors/others in earlier tables.
+Gate variant (fill_gate 1, s3/s6 rho1.5, 2 seeds, 5 shapes): no better; mug 1.10-1.15, twoblobs 3.91 at s3, 1.56 at s6.
+8-seed recheck of the recommended config (mug/trefoil/torus/twoblobs/helix), base -> fill K128 s1.5 rho1.5:
+mug 0.0548+-0.0010 -> 0.0571+-0.0013 (+4%, ~2 sigma, small but real), trefoil 0.0425 -> 0.0433 (+0.0008, ~1 sigma, noise),
+torus 0.0617 -> 0.0628 (+-0.0027, noise), helix 0.0451 -> 0.0450, twoblobs 0.1344+-0.0041 -> 0.0678+-0.0240 (4.26x -> 2.15x).
+
+Render: docs/media/v5/twoblobs_fill_attract.png (seed 0: base 0.127 / fill s1.5 0.058 / fill s3 0.044). The gain is only a
+handful of cells (2-8 of 256) that reach the second blob, enough to cut the target->cell (r2c 0.225 -> 0.07-0.09) term;
+the blob stays mostly empty and the first blob is slightly shifted toward it.
+
+**Verdict:** (a) multi-scale chemotaxis **fails**: every shape gets worse (lr 0.05: +3.5% mean; 0.15 / 0.4 much worse),
+twoblobs barely moves (the extra probes also pull cells off the shapes). (b) attraction to under-filled tissue **works as
+an eval-only change**: mean chamfer/floor 1.528 -> 1.31 (s1.5, rho 1.5), 1.27 at s3 (twoblobs 4.2x -> 1.5-2.0x),
+bunny/teapot/starfish/helix/plate_hole/letterE unchanged within noise, regrow mean 0.0546 -> 0.0499 (0.0463 at s3), outside
+fraction +0.017. Costs: mug +4% at s1.5 (+10-13% at s3), torus/trefoil +~1-3%, so s3 breaks "no shape hurt"; recommended
+config K128 s1.5 rho1.5 hurts only mug by ~2 sigma. K=32 does nothing (too few points land in blob 2: the second blob is ~2.6% of the box).
+Not tried: fine-tune with the term on (no config was "close"; the eval-only mean already moved 14%, and a fine-tune might also
+remove the mug regression, worth one Colab run next). Control v5_C1ctrl exists (1.54), same as v4_ptsG within noise.
+**Browser cost:** (a) 12 more DNAField MLP evals per cell per step (3x the 7 existing stencil evals), a drop-in to sim.ts;
+(b) K=128 field evals per step (shared by all cells: about as costly as 18 cells' stencils) plus a K x N density pass
+(a reduction over cells: separate compute pass writing K weights) and N x K read in the cell pass, plus a per-step PRNG for the
+points; cheap in total but needs a new WGSL pass and a cell-count-independent random source; also nondeterministic unless seeded.
+
+## C6b. Fine-tune with fill_attract ON (v4_ptsG init), branch exp/v5-c6-long-range-chemotaxis
+
+**What changed:** scripts/train_3d.py: new config fields `fill_k` (32), `fill_gate` (0.0), `save_every` (saves current, not
+best-val, weights to model_step<N>.pt). fill_k/fill_gate are passed to MitosisNCA for rollouts (same physics as eval)
+and stored in the checkpoint config (bench.load_models already reads them). Best-val selection returned step 100 (almost the
+init, max |dW| 0.004) in both runs, so model.pt is NOT used; all numbers are from the step checkpoints.
+Two Colab runs (L4 / T4), 600 steps, v4_ptsG recipe (batch 12, lr 1e-4, t_grow 45, fire 1.0, deep-sup, rotate, surface 0.25,
+point-field, OT 1.0, dna-noise 0.08, enc-lr-factor 0, repel 0.11, chemotaxis 0.15), plus fill K=128, rho 1.5:
+`python scripts/train_3d.py --init-from runs/v4_ptsG/model.pt --steps 600 --batch-size 12 --lr 1e-4 --t-grow 45 --t-regrow 24 --fire-rate 1.0 --max-births-train 12 --dna-noise 0.08 --enc-lr-factor 0.0 --deep-supervision --saturation-weight 0.05 --rotate-augment --surface-frac 0.25 --val-every 100 --repel-r 0.11 --chemotaxis 0.15 --point-field --ot-weight 1.0 --val-steps 90 --bench-seeds 0 --save-every 150 --fill-k 128 --fill-rho 1.5 --fill-attract {1.5|3.0} --run-name v5_C6ft{15|30}` via scripts/colab_job.sh (sessions stopped).
+Bench: `.venv/bin/python scripts/bench.py --ckpt runs/<run>/model_step<N>.pt --seeds 3 --out runs/bench/<run>_s<N>.json` (MPS; fill
+physics read from the checkpoint config). Control column v5_C1ctrl = another agent's plain fine-tune (selected ckpt).
+
+### chamfer/floor, 3 seeds
+| cfg | mean | outside | regrow | bunny | teapot | starfish | torus | helix | trefoil | mug | letterE | twoblobs | plate_hole |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| v4_ptsG | 1.528 | 0.276 | 0.0546 | 1.63 | 1.50 | 1.01 | 1.16 | 1.09 | 1.14 | 1.04 | 1.39 | 4.20 | 1.10 |
+| v5_C1ctrl (plain ft) | 1.543 | 0.284 | 0.0499 | 1.65 | 1.51 | 1.04 | 1.16 | 1.14 | 1.20 | 1.04 | 1.37 | 4.23 | 1.10 |
+| eval-only fill s1.5 | 1.309 | 0.293 | 0.0499 | 1.63 | 1.50 | 1.01 | 1.16 | 1.08 | 1.16 | 1.08 | 1.41 | 1.96 | 1.10 |
+| eval-only fill s3 | 1.274 | 0.290 | 0.0463 | 1.61 | 1.51 | 1.01 | 1.18 | 1.09 | 1.17 | 1.15 | 1.40 | 1.50 | 1.11 |
+| ft15 step150 | 1.308 | 0.298 | 0.0480 | 1.64 | 1.49 | 1.02 | 1.18 | 1.11 | 1.17 | 1.05 | 1.44 | 1.88 | 1.11 |
+| ft15 step300 | 1.431 | 0.301 | 0.0520 | 1.70 | 1.49 | 1.06 | 1.24 | 1.12 | 1.20 | 1.06 | 1.50 | 2.75 | 1.19 |
+| ft15 step450 | 1.397 | 0.304 | 0.0495 | 1.73 | 1.52 | 1.09 | 1.29 | 1.14 | 1.20 | 1.05 | 1.49 | 2.26 | 1.19 |
+| ft15 step600 | 1.357 | 0.315 | 0.0521 | 1.76 | 1.52 | 1.07 | 1.24 | 1.14 | 1.21 | 1.02 | 1.54 | 1.91 | 1.16 |
+| ft30 step150 | 1.302 | 0.296 | 0.0467 | 1.65 | 1.49 | 1.03 | 1.19 | 1.10 | 1.19 | 1.19 | 1.36 | 1.71 | 1.11 |
+| ft30 step300 | 1.299 | 0.291 | 0.0470 | 1.72 | 1.52 | 1.06 | 1.16 | 1.14 | 1.17 | 1.19 | 1.35 | 1.60 | 1.08 |
+| ft30 step450 | 1.301 | 0.291 | 0.0468 | 1.68 | 1.56 | 1.03 | 1.19 | 1.13 | 1.15 | 1.19 | 1.41 | 1.63 | 1.05 |
+| ft30 step600 | 1.292 | 0.293 | 0.0466 | 1.67 | 1.55 | 1.03 | 1.18 | 1.12 | 1.15 | 1.19 | 1.37 | 1.58 | 1.08 |
+
+### 8 seeds (runs/bench/v5_C6{ctl8,eval15_8,ft15_s150_8,ft30_s600_8}.json)
+| cfg | mean | outside | regrow | mug | letterE | twoblobs | torus | trefoil | bunny |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| v4_ptsG | 1.537 | 0.275 | 0.0548 | 1.04+-0.02 | 1.41+-0.03 | 4.26+-0.13 | 1.17+-0.01 | 1.15+-0.02 | 1.65+-0.03 |
+| eval-only fill s1.5 | 1.335 | 0.289 | 0.0512 | 1.09+-0.03 | 1.42+-0.03 | 2.15+-0.76 | 1.19+-0.05 | 1.17+-0.02 | 1.64+-0.03 |
+| ft15 step150 | 1.317 | 0.297 | 0.0511 | 1.05+-0.03 | 1.45+-0.03 | 1.92+-0.18 | 1.20+-0.04 | 1.18+-0.02 | 1.65+-0.02 |
+| ft30 step600 | 1.296 | 0.290 | 0.0467 | 1.19+-0.02 | 1.38+-0.04 | 1.58+-0.09 | 1.21+-0.03 | 1.16+-0.02 | 1.67+-0.02 |
+
+**Verdict: no real gain from fine-tuning.** (1) Fine-tune at strength 1.5 does not beat eval-only: step150 equals it
+(1.308 vs 1.309), later steps get worse (step300 1.43) as torus/letterE/plate_hole/bunny degrade; val chamfer also rose
+0.0206 -> 0.0241. (2) Strength 3: 1.292-1.302 vs eval-only 1.274, i.e. the NCA did not adapt; mug stays +15-19% (1.04 -> 1.19,
+far outside noise) at every checkpoint, so training did not remove the mug cost. (3) Gains over v4_ptsG are almost all twoblobs
+(4.2x -> 1.6-1.9x); other shapes are flat or slightly worse (ft15_s150 torus/trefoil/letterE +0.03-0.04 = 1-2 sigma, so
+borderline). 8-seed: ft15_s150 1.317 vs eval-only s1.5 1.335 is within noise (twoblobs eval-only std 0.76). One training run
+per config, no training-seed repeats, so small differences are not resolved. Best "hurts nothing beyond noise": ft15 step150 or
+eval-only s1.5 (mug +4%); neither is a clear improvement over the other, and ft15 step150 is nearly the init (just 150 steps).
+Render (docs/media/v5/c6_finetune_fill.png): the twoblobs gain is only ~4-5 stray cells reaching blob 2 (no real filling of it);
+mug/letterE look the same except ft30 mug cavity a bit more ragged. Recommendation: keep fill_attract eval-only (s1.5, rho 1.5, K128)
+if used at all; do not spend more compute on fine-tuning it. No control for this exact recipe without fill was run (v5_C1ctrl
+is a different recipe: 800 steps, selected ckpt).
+
+## W1. Browser port of fill_attract (web/), branch exp/v5-web-fill-attract
+
+**What changed:** the C6(b) `fill_attract` term now runs in the browser sim; lr_chemo is not ported.
+- scripts/export_web.py: flags --fill-attract/--fill-k/--fill-rho/--fill-sigma/--fill-gate override the checkpoint
+  config; fill_* keys are written to weights.json only when fill_attract > 0 (absent = off, json/bin byte-identical
+  to the shipped ones for v4_ptsG, checked with cmp/diff).
+- web/src/lib/sim.ts: new compute pass `fillPointsFn` (one thread per probe point: PCG hash of step*K+k -> uniform
+  point in [-1,1]^3, field occupancy via evalDnaProbe, density = sum of Gaussians (fill_sigma) over living cells,
+  weight = relu(occ - min(1, dens/rho))), run before the cell pass only when fill_attract > 0. The cell pass adds
+  fill_attract*(1 - fill_gate*own occupancy)/K * sum_k w_k*(pt-pos)/(|pt-pos|+1e-3) to the displacement, in the same
+  sum as repulsion/chemotaxis/wall (python adds it to step_disp identically). Constants all from the manifest.
+- web/src/lib/genome.ts exports pcg/u01 (existing RNG), dna.ts manifest type gets the optional fill_* keys.
+- Probe points are stored in budOut after the N bud entries: the step pass already binds the WebGPU max of 8 storage
+  buffers (a separate buffer failed validation in the headless run, which is how this was found).
+
+**Verify (no training):** `cd web && bun run build` and `bun run check` pass. Exported
+`export_web.py --ckpt runs/v4_ptsG/model.pt --fill-attract 1.5 --fill-k 128 --fill-rho 1.5 --out-dir <tmp>` (not web/public).
+Headless Chrome (WebGPU via Metal works) on the built page served with those weights and with the unchanged export:
+no WebGPU/WGSL warnings, both grow 1 -> 256 cells. Not checked: numerical equality with python (the PRNG differs by
+design, and there is no readback harness), nor shape quality in the browser; python numbers are C6's.
+**Verdict:** ported and loads/runs; behaviour with fill_attract absent is unchanged. Cost: one extra 128-thread pass
+(each does a 256-cell density loop and one field MLP) plus a 128-iteration loop per cell.
+
+## C7. Point-cloud field in the browser (eval-only on v4_ptsG), branch exp/v5-c7-pointcloud-field-in-browser
+
+**What changed:** bench.py `--field-mode points|oracle|fit` + `--pc-radius/--pc-width`; PointCloudField built from the SAME
+256 input points the browser gets, z from the encoder, NO genome fit (`points`). `oracle` = PointCloudField on the dense
+8192-pt reference (upper bound, NOT shippable). scripts/render_field.py renders ref / fitted / pointcloud (docs/media/v5/c7_*.png).
+Merged exp/v5-c6-long-range-chemotaxis first (fill flags). No training; model v4_ptsG; local MPS.
+The rollout with no fit is deterministic at fire 1, so seed std is exactly 0 for pointcloud (8 seeds = 1 run); only the fitted
+baseline has seed variance (per-shape std 0.0004-0.004 chamfer, mean-over-shapes norm chamfer 1.528 (3 seeds) vs 1.537 (8)).
+The differences below are therefore deterministic, but they are per-SHAPE effects on 10 shapes (see per-shape swings), and this
+bench is also the test set: the sweep was kept to 12 (radius, width) points and the choice below is by mean over all 10 shapes.
+
+Commands: `.venv/bin/python scripts/bench.py --seeds 3 --field-mode points [--pc-radius R --pc-width W] [--seed-mode centroid]
+[--fill-attract 1.5 --fill-k 128 --fill-rho 1.5] --out runs/bench/v5_C7_<name>.json`; baseline `--seeds 8 --out runs/bench/v5_C7_fit8.json`.
+
+### Radius/width sweep (field = 256 input points; mean over 10 shapes; norm = chamfer/floor)
+| radius \ width | 0.03 | 0.05 | 0.08 | 0.12 | 0.2 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 0.07 | 1.580 | 1.306 | 1.249 | 1.308 | 1.482 |
+| 0.095 (training value) | 1.505 | **1.466** | 1.249 | 1.318 | - |
+| 0.12 | 1.491 | 1.482 | 1.247 | - | - |
+
+Fitted field baseline: 1.537 (8 seeds), 1.528 (3). Training-default pointcloud (0.095/0.05): 1.466. Reference: v5_C1ctrl 1.543.
+WARNING: the w 0.08 jump (1.47 -> 1.25) is almost entirely twoblobs (3.91 -> 1.40): a wider field lets a trickle (~14 cells) cross
+the gap to blob 2. Excluding twoblobs, w 0.08 is 1.232, i.e. same as fitted (1.234) and worse than w 0.05 (1.195). Do not read it as a general gain.
+
+### Headline (mean over 10 shapes, chamfer/floor; outside fraction; regrow chamfer)
+| config | norm all | norm w/o twoblobs | outside | regrow chamfer | seeds |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| v4_ptsG fitted (browser today) | 1.537 | 1.234 | 0.275 | 0.0548 | 8 |
+| v5_C1ctrl (other agent) | 1.543 | - | 0.284 | 0.0499 | 3 |
+| pointcloud 256 pts, r.095 w.05 | 1.466 | 1.195 | 0.262 | 0.0538 | 8 (det.) |
+| pointcloud 256 pts, r.095 w.08 | 1.249 | 1.232 | 0.303 | 0.0469 | 8 (det.) |
+| ORACLE dense ref, r.095 w.05 | 1.397 | 1.117 | 0.254 | 0.0506 | 3 |
+| ORACLE dense ref, r.095 w.08 | 1.186 | 1.165 | 0.291 | 0.0440 | 3 |
+| fitted + fill (1.5/k128/rho1.5) | 1.309 | 1.237 | 0.293 | 0.0499 | 3 |
+| pointcloud w.05 + fill | **1.227** | 1.192 | 0.266 | 0.0457 | 3 |
+| pointcloud w.08 + fill | 1.282 | 1.281 | 0.317 | 0.0486 | 3 |
+| pointcloud w.05 + centroid seed | 1.490 | 1.203 | 0.263 | 0.0539 | 3 |
+| pointcloud w.08 + centroid seed | 1.240 | 1.225 | 0.291 | 0.0470 | 3 |
+| pointcloud w.08 + fill + centroid | 1.283 | 1.278 | 0.311 | 0.0486 | 3 |
+| fitted + centroid / fitted + fill + centroid | 1.524 / 1.300 | 1.253 / 1.242 | 0.292 / 0.286 | 0.0550 / 0.0494 | 3 |
+
+### Per-shape chamfer/floor
+| shape | fitted (8 seeds, ± std) | pc w.05 | pc w.08 | oracle w.08 | pc w.05 + fill |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| bunny | 1.65 ± 0.03 | 1.44 | 1.47 | 1.46 | 1.44 |
+| teapot | 1.51 ± 0.04 | 1.39 | 1.42 | 1.41 | 1.39 |
+| starfish3d | 1.02 ± 0.01 | 1.06 | 1.09 | 1.01 | 1.06 |
+| torus | 1.17 ± 0.01 | 1.28 | 1.27 | 1.12 | 1.23 |
+| helix | 1.08 ± 0.02 | 1.10 | 1.15 | 1.12 | 1.09 |
+| trefoil | 1.15 ± 0.02 | 1.05 | 1.08 | 1.03 | 1.05 |
+| mug | 1.04 ± 0.02 | 1.16 | 1.17 | 0.99 | 1.18 |
+| letterE | 1.41 ± 0.03 | 1.24 | 1.32 | 1.33 | 1.23 |
+| twoblobs | 4.26 ± 0.13 | 3.91 | 1.40 | 1.38 | 1.54 |
+| plate_hole | 1.08 ± 0.02 | 1.04 | 1.11 | 1.01 | 1.05 |
+
+### Renders (docs/media/v5/c7_{torus,helix,letterE,bunny,twoblobs}.png; fitted | pc w.05 | pc w.08)
+Stranded clusters are NOT gone. Torus: both pointcloud columns still leave scattered cells inside the hole (2-3 stray cells at the
+centre, many cells off the ring) and look more diffuse than fitted (norm 1.28 vs 1.17 = worse). Helix: similar, a bit looser, cells
+spill off the tube. letterE: pointcloud fills the bars/gaps better (1.24 vs 1.41), visibly neater at w.05. bunny: still a blob (surface
+reference vs volume filling; 1.44 vs 1.65). twoblobs: blob 2 empty at w.05; at w.08 a thin cluster of ~14 cells reaches it.
+Cause: the field is now accurate, but the NCA (trained on this field at r.095/w.05) is limited by transport/stranding, not field quality;
+the oracle (perfect dense field) only reaches 1.40 (w.05) / 1.19 (w.08), so the field accounts for at most ~0.14 of the 0.54 above floor.
+
+### Verdict
+- Pointcloud-from-256-points (default r.095 w.05) beats the fitted field modestly: 1.466 vs 1.537 (-0.07), mostly bunny/teapot/letterE/trefoil/twoblobs, hurting torus/mug/starfish by 0.06-0.12. Not a clear win per shape; shape-level swings exceed the mean gain.
+- It removes the 600-step fit entirely (browser latency, determinism) at no loss on the headline, which is the main reason to ship it. Regrow is the same (0.0538 vs 0.0548).
+- Best honest combo: pointcloud w.05 + fill_attract: 1.227 vs fitted + fill 1.309 (3 seeds each; fitted+fill is C6's recommendation). Regrow chamfer 0.0457 vs 0.0499.
+- Width 0.08: only a twoblobs effect, do not tune width on this bench. Centroid seeding: no effect (+/-0.01).
+- The oracle gap (1.40 vs 1.47 for w.05) shows the field is not the main bottleneck; remaining error is cell transport (stranding), which needs NCA dynamics/training changes.
+
+## W2. Point-cloud field in the browser (web port of C7), branch exp/v5-web-pointcloud-field
+
+**What changed:** the browser can run C7's `PointCloudField` instead of the per-mesh fitted DNAField, selected by weights.json.
+- scripts/export_web.py: `--field-mode points|fit` (default fit), `--pc-radius 0.095 --pc-width 0.05`. Points mode adds
+  `field_mode/pc_radius/pc_width` to the manifest; default export is byte-identical to the shipped web/public/weights.* (cmp).
+- web/src/lib/sim.ts: `evalDnaProbe` branches on `fieldMode`: occupancy = sigmoid((r - min_j ||x - p_j||)/w) over the 256 input points
+  (same as python: no length_scale exists on this branch, so no rescaling). It serves everything that probed the field: the 7-point
+  cell stencil, chemotaxis gradient, fill_attract probe occupancy and fill gate. The 256 points are appended to the weights buffer
+  after the weights (the step pass already binds the 8-storage-buffer max, so no new binding). In points mode no genome trainer or
+  loss/DNA readbacks are created, no fit passes run, and loadShapeAndTune = encoder -> DNA, upload points, seed (growth starts at once).
+  Dropped meshes and built-in shapes already go through the same 256-point sampler, so the encoder and the field get the same points.
+  Amputation only edits cell slots, so the field is untouched. Added `getCells()/getTargetPoints()` and a `?debug` window hook for tests.
+- web/src/App.svelte: readout shows "Field: Point cloud" and hides "+200 Fine-tune" in points mode.
+
+**Verify (no training):** `bun run build` and `bun run check` pass. Exports (scratch dir, not web/public):
+`export_web.py --ckpt runs/v4_ptsG/model.pt --field-mode points --fill-attract 1.5 --fill-k 128 --fill-rho 1.5` and the default export.
+Headless Chrome (WebGPU/Metal, puppeteer-core): no WGSL/WebGPU errors (only a 404, favicon), both modes grow 1 -> 256 cells; points
+mode reaches 256 by step ~48 for torus and bunny. Amputation (brush removes 250 of 256) then regrows to 256 in ~2 s in points mode.
+Browser cells read back at step ~96 vs python (bench grow_loop, points field + same fill, 90 steps, 5 RNG seeds) on the SAME 256 points:
+
+| shape | chamfer(cells, 256 input pts) web | same, python (mean +- std, 5 seeds) | chamfer(web, python) | python vs python (seed noise) |
+|---|---|---|---|---|
+| torus | 0.0733 | 0.0726 +- 0.0007 | 0.0429 +- 0.0008 | 0.0436 +- 0.0014 |
+| bunny | 0.0526 | 0.0523 +- 0.0008 | 0.0373 +- 0.0014 | 0.0371 +- 0.0008 |
+
+**Verdict:** the browser rollout is statistically indistinguishable from python: web-vs-python distance equals python seed-to-seed
+distance, and the score against the input points is within 0.001 (one browser run each; step 96 vs 90 steps, an unmatched RNG).
+Quality claims are C7's (points w.05 + fill 1.227 vs fitted + fill 1.309, chamfer/floor), not re-measured here. Not done: fit-mode
+numeric check against python (only that it still grows to 256).
 
 ## C8. Combos, eval-only (branch exp/v5-c8-combos-eval-only): C2 death + C5 1024 + C6 fill + C7 points field
 
@@ -897,7 +945,6 @@ regression; otherwise keep v4_ptsG fitted. No 1024 cells (no gain except twoblob
 vs v5_C1ctrl (1.543) the best 256 config is 1.227 (twoblobs-driven; 1.192 vs 1.245 without it). The bench is the test set and this was
 a ~25-config sweep over it, so the 3% non-twoblobs gain is optimistic.
 
-
 ## C9a. Adaptive spacing, eval-only (branch exp/v5-c9-adaptive-spacing-and-offshape-loss)
 
 **What changed (no training).** `model.adaptive_repel_r(points, c, lo, hi)`; bench.py `--adapt-c C --adapt-lo --adapt-hi [--adapt-fill]`:
@@ -931,7 +978,6 @@ Commands: `scripts/c9a_sweep.sh` (v4_ptsG, 3 seeds, MPS); P = `--field-mode poin
 slightly different, only letterE improves (1.23 -> 1.18, -4%; the one shape the hypothesis predicted). The two-sided clamp
 (bigger radius on bunny/teapot/mug/torus) is worse everywhere. Scaling fill_sigma with it is worse on letterE. So repel radius is not what strands cells.
 The rest of the sweep: the adaptive radius is cheap and harmless but pointless; not carried into the C9b training (kept fixed 0.11).
-
 
 ## C9b. Fine-tune with an off-shape hinge loss (v4_ptsG init; Colab L4 x2 + local MPS control)
 
@@ -983,3 +1029,4 @@ ctrl 1.201 would also trip it, but it is the control and was almost done, so it 
 Ship nothing from C9. Best single config remains the C8 one: v4_ptsG weights unchanged, points field (r 0.095, w 0.05) + fill 1.5/128/1.5, fixed repel_r 0.11
 (excl-twoblobs 1.192, all-10 1.227) or, if the torus/mug/starfish regression matters, keep v4_ptsG fitted (1.230 / 1.528). Adaptive spacing (C9a) and the off-shape loss (C9b)
 are both within noise of those and are left opt-in (default off). Total configs touched on the bench in C9: 6 adaptive-eval + 12 checkpoints. Colab sessions stopped.
+

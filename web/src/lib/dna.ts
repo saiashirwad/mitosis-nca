@@ -12,6 +12,16 @@ export interface WeightsManifest {
   sigma_far: number;
   repel_r: number;
   chemotaxis?: number;
+  /** Opt-in fill_attract physics term (absent or 0 = off). See MitosisNCA.fill_attract. */
+  fill_attract?: number;
+  fill_k?: number;
+  fill_rho?: number;
+  fill_sigma?: number;
+  fill_gate?: number;
+  /** 'points' = point-cloud field over the 256 input points (no genome fit); absent/'fit' = fitted DNAField. */
+  field_mode?: 'fit' | 'points';
+  pc_radius?: number;
+  pc_width?: number;
   total_floats: number;
   offsets: Record<string, number>;
 }
