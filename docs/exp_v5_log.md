@@ -501,3 +501,33 @@ the oracle (perfect dense field) only reaches 1.40 (w.05) / 1.19 (w.08), so the 
 - Best honest combo: pointcloud w.05 + fill_attract: 1.227 vs fitted + fill 1.309 (3 seeds each; fitted+fill is C6's recommendation). Regrow chamfer 0.0457 vs 0.0499.
 - Width 0.08: only a twoblobs effect, do not tune width on this bench. Centroid seeding: no effect (+/-0.01).
 - The oracle gap (1.40 vs 1.47 for w.05) shows the field is not the main bottleneck; remaining error is cell transport (stranding), which needs NCA dynamics/training changes.
+
+## W2. Point-cloud field in the browser (web port of C7), branch exp/v5-web-pointcloud-field
+
+**What changed:** the browser can run C7's `PointCloudField` instead of the per-mesh fitted DNAField, selected by weights.json.
+- scripts/export_web.py: `--field-mode points|fit` (default fit), `--pc-radius 0.095 --pc-width 0.05`. Points mode adds
+  `field_mode/pc_radius/pc_width` to the manifest; default export is byte-identical to the shipped web/public/weights.* (cmp).
+- web/src/lib/sim.ts: `evalDnaProbe` branches on `fieldMode`: occupancy = sigmoid((r - min_j ||x - p_j||)/w) over the 256 input points
+  (same as python: no length_scale exists on this branch, so no rescaling). It serves everything that probed the field: the 7-point
+  cell stencil, chemotaxis gradient, fill_attract probe occupancy and fill gate. The 256 points are appended to the weights buffer
+  after the weights (the step pass already binds the 8-storage-buffer max, so no new binding). In points mode no genome trainer or
+  loss/DNA readbacks are created, no fit passes run, and loadShapeAndTune = encoder -> DNA, upload points, seed (growth starts at once).
+  Dropped meshes and built-in shapes already go through the same 256-point sampler, so the encoder and the field get the same points.
+  Amputation only edits cell slots, so the field is untouched. Added `getCells()/getTargetPoints()` and a `?debug` window hook for tests.
+- web/src/App.svelte: readout shows "Field: Point cloud" and hides "+200 Fine-tune" in points mode.
+
+**Verify (no training):** `bun run build` and `bun run check` pass. Exports (scratch dir, not web/public):
+`export_web.py --ckpt runs/v4_ptsG/model.pt --field-mode points --fill-attract 1.5 --fill-k 128 --fill-rho 1.5` and the default export.
+Headless Chrome (WebGPU/Metal, puppeteer-core): no WGSL/WebGPU errors (only a 404, favicon), both modes grow 1 -> 256 cells; points
+mode reaches 256 by step ~48 for torus and bunny. Amputation (brush removes 250 of 256) then regrows to 256 in ~2 s in points mode.
+Browser cells read back at step ~96 vs python (bench grow_loop, points field + same fill, 90 steps, 5 RNG seeds) on the SAME 256 points:
+
+| shape | chamfer(cells, 256 input pts) web | same, python (mean +- std, 5 seeds) | chamfer(web, python) | python vs python (seed noise) |
+|---|---|---|---|---|
+| torus | 0.0733 | 0.0726 +- 0.0007 | 0.0429 +- 0.0008 | 0.0436 +- 0.0014 |
+| bunny | 0.0526 | 0.0523 +- 0.0008 | 0.0373 +- 0.0014 | 0.0371 +- 0.0008 |
+
+**Verdict:** the browser rollout is statistically indistinguishable from python: web-vs-python distance equals python seed-to-seed
+distance, and the score against the input points is within 0.001 (one browser run each; step 96 vs 90 steps, an unmatched RNG).
+Quality claims are C7's (points w.05 + fill 1.227 vs fitted + fill 1.309, chamfer/floor), not re-measured here. Not done: fit-mode
+numeric check against python (only that it still grows to 256).

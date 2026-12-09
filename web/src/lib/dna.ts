@@ -18,6 +18,10 @@ export interface WeightsManifest {
   fill_rho?: number;
   fill_sigma?: number;
   fill_gate?: number;
+  /** 'points' = point-cloud field over the 256 input points (no genome fit); absent/'fit' = fitted DNAField. */
+  field_mode?: 'fit' | 'points';
+  pc_radius?: number;
+  pc_width?: number;
   total_floats: number;
   offsets: Record<string, number>;
 }

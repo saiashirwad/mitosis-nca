@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import torch
@@ -29,6 +30,13 @@ class ExportConfig:
     """Override fill_sigma (density kernel width)."""
     fill_gate: float | None = None
     """Override fill_gate (1 = scale the pull by 1 - own field occupancy)."""
+    field_mode: Literal["fit", "points"] = "fit"
+    """'fit' = browser fits a DNAField genome per mesh (default, manifest unchanged); 'points' = the
+    browser evaluates PointCloudField over the 256 input points (no fit, growth starts at once)."""
+    pc_radius: float = 0.095
+    """PointCloudField radius (points mode only)."""
+    pc_width: float = 0.05
+    """PointCloudField width (points mode only)."""
 
 
 def main() -> None:
@@ -80,6 +88,11 @@ def main() -> None:
         manifest["fill_rho"] = float(meta.get("fill_rho", 3.0))
         manifest["fill_sigma"] = float(meta.get("fill_sigma", 0.12))
         manifest["fill_gate"] = float(meta.get("fill_gate", 0.0))
+    # Opt-in point-cloud field: only written when on, so default exports stay byte-identical.
+    if cfg.field_mode == "points":
+        manifest["field_mode"] = "points"
+        manifest["pc_radius"] = cfg.pc_radius
+        manifest["pc_width"] = cfg.pc_width
     json_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Exported {cursor:,} floats ({bin_path.stat().st_size:,} bytes) -> {bin_path}")
 
