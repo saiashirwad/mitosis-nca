@@ -1030,3 +1030,30 @@ Ship nothing from C9. Best single config remains the C8 one: v4_ptsG weights unc
 (excl-twoblobs 1.192, all-10 1.227) or, if the torus/mug/starfish regression matters, keep v4_ptsG fitted (1.230 / 1.528). Adaptive spacing (C9a) and the off-shape loss (C9b)
 are both within noise of those and are left opt-in (default off). Total configs touched on the bench in C9: 6 adaptive-eval + 12 checkpoints. Colab sessions stopped.
 
+## S. Integration and ship (branch exp/v5-honest-eval-and-model-improvements)
+
+**What changed:** merged C3, then C9 (carries C2, C5, C6, C7, C8, C9), then the web point-cloud branch (W1, W2); conflicts only in
+train_3d.py (config fields kept from both sides, one `select_best`; online-data batches are cut to `batch_size - n_fit` so
+`--online-data` composes with `--fit-frac`) and this log (all entries kept, ordered A, B, colab, C1, C2, C3, C5, C5b, C6, C6b, W1, C7, W2, C8, C9).
+Shipped: `export_web.py --ckpt runs/v4_ptsG/model.pt --field-mode points --fill-attract 1.5 --fill-k 128 --fill-rho 1.5` ->
+web/public/weights.bin (unchanged bytes: same weights) + weights.json (adds field_mode/pc_*/fill_*). Browser default is now: no genome fit,
+growth starts at once; fit mode stays available via `export_web.py --field-mode fit`. UI copy no longer says the genome is fine-tuned.
+
+**Checks after merge (defaults must stay bit-identical to v4):**
+
+| check | result |
+|---|---|
+| (a) `bench.py --ckpt runs/v4_ptsG/model.pt --seeds 3` vs runs/bench/v4_ptsG.json | summary identical (norm chamfer 1.5276) |
+| (b) same + `--field-mode points --fill-attract 1.5 --fill-k 128 --fill-rho 1.5` vs runs/bench/c8_best256.json | summary identical, 1.2272 mean chamfer/floor (C8: 1.227) |
+| (c) `train_3d.py --init-from runs/v4_ptsG/model.pt --steps 3`; plus `--online-data --broad-frac 0.5 --fit-frac 0.5 --fit-pool 8 --fit-steps 5 --offshape-weight 0.1 --steps 2` | both run |
+| (d) `cd web && bun install && bun run build && bun run check` | build ok, 0 errors 0 warnings |
+| (e) default `export_web.py` (pre-ship) vs committed web/public/weights.* | byte-identical (cmp) |
+
+**Headless Chrome WebGPU (W2 recipe, puppeteer-core, `vite preview` of the built app with the shipped weights):** no WGSL/WebGPU errors
+(only the favicon 404); starfish and torus reach 256 cells in ~1.5 s wall (point-cloud field, no fit); amputation (brush kills 250, 6 survive,
+read-back shows ~50) regrows to 256 in ~1.5 s. Readout shows "Field: Point cloud".
+
+**Verdict:** shipped v5 = v4_ptsG weights + point-cloud field + fill_attract. Honest bench (3 seeds, bench shapes also used to choose settings):
+1.23x the noise floor vs v4's 1.53x and v3's 1.90x; excluding the disconnected two-blobs shape 1.19x vs 1.23x (small gain). Torus (0.061 -> 0.065),
+mug (0.055 -> 0.062) and starfish (0.044 -> 0.046) are slightly worse than v4 fitted. No training change beat v4_ptsG.
+Not removed: scripts/c9a_sweep.sh (referenced by the C9a entry for reproducibility).
