@@ -737,3 +737,86 @@ gap, so it is not a seed-position artefact; the E and helix are lumpier/ragged v
 not better than 256 apart from twoblobs. Seeding inside the shape (+ train on it) is the one thing that helped; the
 cell count itself still isn't buying quality (the field radius / 256-point input is the likelier limit, as noted in C5).
 Caveats: single training run each, test-bench checkpoint picking noted above, lr schedule restarts in seed2.
+
+
+## C8. Combos, eval-only (branch exp/v5-c8-combos-eval-only): C2 death + C5 1024 + C6 fill + C7 points field
+
+**What changed.** Merged exp/v5-c2-cell-death and exp/v5-c5-more-cells into the C6+C7 branch (conflicts in model.py, bench.py,
+train_3d.py, log resolved by keeping every opt-in). One real interaction: with length_scale s != 1 the C6 terms now scale too
+(fill_sigma and lr_chemo probe radii x s, long-range displacement x s), so s = 1 is bit-identical. bench.py: `--death-p/--death-k`
+overrides. New scripts/render_c8.py. No training.
+Verified after the merge: plain bench on v4_ptsG reproduces the A1 table exactly (mean norm 1.53, same per-shape numbers);
+C7 best (`--field-mode points --pc-radius 0.095 --pc-width 0.05 --fill-attract 1.5 --fill-k 128 --fill-rho 1.5`) = 1.227; a 3-step
+train_3d.py (with --death-p/--fill-attract/--lr-chemo) runs. Seeds = 3 (the points-field rollout has no fit; fill's random
+probe points are seeded per bench seed, so std is small but non-zero).
+
+### a) Death rule on v4_ptsG + points field + fill (cmd: C7 best + `--death-p P --death-k K`; 3 seeds)
+| death | norm all | norm w/o twoblobs | twoblobs norm | outside | regrow chamfer |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| no death (C7 best) | 1.227 | 1.192 | 1.54 | 0.266 | 0.0457 |
+| p 0.1 / k 3 | 1.240 | 1.189 | 1.70 | 0.265 | 0.0461 |
+| p 0.1 / k 6 | 1.226 | 1.190 | 1.55 | 0.266 | 0.0457 |
+| p 0.2 / k 3 | 1.456 | 1.188 | 3.86 | 0.271 | 0.0511 |
+| p 0.2 / k 6 | 1.234 | 1.188 | 1.65 | 0.267 | 0.0461 |
+| p 0.3 / k 3 | 1.475 | 1.192 | 4.03 | 0.273 | 0.0536 |
+| p 0.3 / k 6 | 1.254 | 1.190 | 1.83 | 0.264 | 0.0472 |
+
+**Verdict a): no win.** Without twoblobs every setting is 1.188-1.192 vs 1.192 (no death): identical to noise. Cells stay at 256
+(slots are refilled). Aggressive settings (k 3 with p 0.2/0.3) kill the trickle of cells crossing to the second blob and
+wreck twoblobs (1.54 -> 3.9-4.0); p 0.1/k 6 is a no-op (1.226). Even with the sharp point field, off-shape cells do not sit below
+occupancy 0.1-0.3 long enough to matter. Not shipped.
+
+### b) 1024-cell seed-inside checkpoint (runs/v5_C5_1024seed2; `--max-cells 1024 --seed-mode centroid`; 3 seeds; absolute chamfer)
+fit = browser genome fit (as in C5b); ptsU = points field r0.095/w0.05; ptsS = scaled by length_scale 0.63 (r0.06/w0.0315); fill = C7 fill flags.
+| config | mean abs chamfer | w/o twoblobs | outside | bunny / teapot | torus / helix / mug / letterE | twoblobs |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| s2_400_fit | 0.0462 | 0.0464 | 0.430 | 0.042 / 0.0431 | 0.0685 / 0.0522 / 0.0498 / 0.0444 | 0.0435 |
+| s2_400_fitfill | 0.0485 | 0.0491 | 0.441 | 0.0421 / 0.0433 | 0.0748 / 0.0586 / 0.0612 / 0.0436 | 0.043 |
+| s2_400_ptsU | 0.0501 | 0.0499 | 0.488 | 0.0362 / 0.0382 | 0.0759 / 0.0664 / 0.0656 / 0.0449 | 0.0515 |
+| s2_400_ptsUfill | 0.0502 | 0.0502 | 0.489 | 0.0357 / 0.0386 | 0.0788 / 0.0663 / 0.0694 / 0.0431 | 0.05 |
+| s2_400_ptsS | 0.0543 | 0.0538 | 0.420 | 0.0325 / 0.0349 | 0.0871 / 0.0722 / 0.0731 / 0.0543 | 0.0587 |
+| s2_400_ptsSfill | 0.0545 | 0.0539 | 0.417 | 0.0318 / 0.038 | 0.0874 / 0.0726 / 0.0737 / 0.0537 | 0.059 |
+| s2_F_fit | 0.0497 | 0.0493 | 0.417 | 0.0439 / 0.0444 | 0.0738 / 0.0562 / 0.0509 / 0.0475 | 0.0525 |
+| s2_F_fitfill | 0.0535 | 0.0540 | 0.431 | 0.044 / 0.0448 | 0.0938 / 0.0604 / 0.0645 / 0.0469 | 0.0493 |
+| s2_F_ptsU | 0.0515 | 0.0514 | 0.477 | 0.0359 / 0.039 | 0.0815 / 0.0639 / 0.0696 / 0.0468 | 0.0532 |
+| s2_F_ptsUfill | 0.0547 | 0.0551 | 0.491 | 0.0369 / 0.0408 | 0.0924 / 0.0699 / 0.0821 / 0.0453 | 0.0514 |
+| s2_F_ptsS | 0.0546 | 0.0547 | 0.403 | 0.0326 / 0.0362 | 0.0931 / 0.0691 / 0.0782 / 0.0516 | 0.0535 |
+| s2_F_ptsSfill | 0.0548 | 0.0549 | 0.401 | 0.0326 / 0.038 | 0.0939 / 0.0691 / 0.0803 / 0.0504 | 0.0538 |
+(s2_400 = step 400, best-of-8 on this bench so optimistic; s2_F = final; refs: ptsG@256 0.0544 / 0.0456 w/o twoblobs.)
+
+**Verdict b): no win.** At 1024 the fitted field is the best of the six for both checkpoints (0.0462 / 0.0497). The points field
+helps only bunny/teapot (reference is a surface, fewer cells inside = lower chamfer) and hurts torus, helix, mug, twoblobs
+(+0.005-0.025). The length-scaled radius is worse than the unscaled one: a 256-point input cannot support a thinner field. Fill
+hurts at 1024 (mug 0.050 -> 0.061-0.082, torus 0.0685 -> 0.075-0.094). Death not run at 1024 since a) showed no gain.
+
+### Best 256 config vs v4_ptsG vs v5_C1ctrl (chamfer mean +- std over 3 seeds; (chamfer/floor))
+Best = v4_ptsG + `--field-mode points --pc-radius 0.095 --pc-width 0.05 --fill-attract 1.5 --fill-k 128 --fill-rho 1.5`.
+| shape | v4_ptsG (fit) | v5_C1ctrl | best 256 | outside best / ptsG |
+| :--- | :---: | :---: | :---: | :---: |
+| bunny | 0.0464±0.0007 (1.63) | 0.0469±0.0007 (1.65) | 0.0409±0.0004 (1.44) | 0.775 / 0.798 |
+| teapot | 0.0435±0.0003 (1.50) | 0.0437±0.0012 (1.51) | 0.0403±0.0006 (1.39) | 0.780 / 0.820 |
+| starfish3d | 0.0438±0.0004 (1.01) | 0.0449±0.0002 (1.04) | 0.0461±0.0005 (1.06) | 0.055 / 0.042 |
+| torus | 0.0612±0.0004 (1.16) | 0.0611±0.0009 (1.16) | 0.0650±0.0005 (1.23) | 0.083 / 0.018 |
+| helix | 0.0455±0.0003 (1.09) | 0.0476±0.0011 (1.14) | 0.0454±0.0001 (1.09) | 0.132 / 0.115 |
+| trefoil | 0.0422±0.0004 (1.14) | 0.0442±0.0010 (1.20) | 0.0389±0.0002 (1.05) | 0.078 / 0.167 |
+| mug | 0.0547±0.0008 (1.04) | 0.0547±0.0002 (1.04) | 0.0618±0.0001 (1.18) | 0.143 / 0.039 |
+| letterE | 0.0374±0.0005 (1.39) | 0.0367±0.0012 (1.37) | 0.0329±0.0002 (1.23) | 0.266 / 0.414 |
+| twoblobs | 0.1327±0.0040 (4.20) | 0.1336±0.0013 (4.23) | 0.0487±0.0008 (1.54) | 0.254 / 0.216 |
+| plate_hole | 0.0362±0.0006 (1.10) | 0.0363±0.0006 (1.10) | 0.0347±0.0000 (1.05) | 0.098 / 0.129 |
+| **mean** (norm / outside / regrow / abs / norm w/o twoblobs) | 1.528 / 0.276 / 0.0546 / 0.0544 / 1.230 | 1.543 / 0.284 / 0.0499 / 0.0550 / 1.245 | **1.227 / 0.266 / 0.0457 / 0.0455 / 1.192** | |
+
+Beyond noise (fit std <= 0.0012 abs): better on bunny (-0.0055), teapot (-0.0032), trefoil (-0.0033), letterE (-0.0045), twoblobs
+(-0.084), plate_hole (-0.0015); WORSE on starfish3d (+0.0023), torus (+0.0038, outside 0.018 -> 0.083), mug (+0.0071, outside
+0.039 -> 0.143); helix equal. Excluding twoblobs the gain is only 1.230 -> 1.192 (3%); about 90% of the headline gain is twoblobs.
+
+### Renders (docs/media/v5/c8_{torus,helix,letterE,bunny,twoblobs,mug}.png: reference | v4_ptsG | best 256 | best 1024 (s2@400 fit, centroid seed); torus/helix/letterE/mug LOOKED AT)
+Stranded clusters are NOT gone. 256 best: torus ring is more ragged and the hole has stray cells (outside 0.03 -> 0.07); mug wall is
+more diffuse with scattered interior cells (outside 0.04 -> 0.15); helix about unchanged; letterE fills stem and bars better (the one
+clear visual gain). 1024: a spiral clump in the torus hole, a cluster on the helix axis, a detached strip in the E gap (outside
+0.23 / 0.36 / 0.61); twoblobs clearly better; mug denser and good.
+
+**Recommendation.** Ship runs/v4_ptsG/model.pt at 256 cells with the point-cloud field (r 0.095, w 0.05, no genome fit) plus
+fill_attract 1.5 / fill_k 128 / fill_rho 1.5 only if the twoblobs/letterE/bunny/teapot/trefoil gain is worth the torus/mug/starfish
+regression; otherwise keep v4_ptsG fitted. No 1024 cells (no gain except twoblobs, ragged elsewhere), no death rule (no-op or harmful).
+vs v5_C1ctrl (1.543) the best 256 config is 1.227 (twoblobs-driven; 1.192 vs 1.245 without it). The bench is the test set and this was
+a ~25-config sweep over it, so the 3% non-twoblobs gain is optimistic.
