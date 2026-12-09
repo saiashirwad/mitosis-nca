@@ -98,6 +98,9 @@ class MitosisNCA(nn.Module):
         sigma_far: float = 0.45,
         repel_r: float = 0.105,
         chemotaxis: float = 0.0,
+        death_p: float = 0.0,
+        death_k: int = 6,
+        death_logit: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -109,6 +112,14 @@ class MitosisNCA(nn.Module):
         # Fixed physics prior: cells drift up the DNAField occupancy gradient (from the stencil),
         # so the grown shape follows the field that browser ES optimizes.
         self.chemotaxis = chemotaxis
+        # Optional apoptosis (0 = off, old checkpoints unchanged): a cell dies when the field
+        # occupancy at its own coordinate stays below death_p for death_k consecutive steps, or
+        # (death_logit) when a learned death head fires (sigmoid > 0.5, straight-through on mass).
+        self.death_p = death_p
+        self.death_k = death_k
+        self.death_logit = death_logit
+        self.last_deaths: torch.Tensor | None = None
+        self._low: torch.Tensor | None = None  # per-cell consecutive-low-occupancy counter
 
         # [h, mean_near, mean_far, grad_near, grad_far, log1p(dens), local_coord, dna_stencil, dna]
         stencil_dim = 1 + 2 * dim
@@ -130,6 +141,10 @@ class MitosisNCA(nn.Module):
             nn.SiLU(),
             out_layer,
         )
+        if death_logit:
+            self.death_head = nn.Linear(hidden, 1)
+            nn.init.zeros_(self.death_head.weight)
+            nn.init.constant_(self.death_head.bias, -2.0)
 
     def init_embryo(
         self,
@@ -149,6 +164,7 @@ class MitosisNCA(nn.Module):
         mass = torch.zeros((batch_size, max_cells), dtype=torch.float32, device=device)
 
         # Slot 0 starts alive at origin (local Hox coord = 0) with seed marker in channel dim
+        self._low = None
         alive[:, 0] = 1.0
         mass[:, 0] = 1.0
         h[:, 0, self.dim] = 1.0
@@ -238,7 +254,12 @@ class MitosisNCA(nn.Module):
             ],
             dim=-1,
         )
-        raw = self.cell_mlp(percept)
+        if self.death_logit:
+            feats = self.cell_mlp[:-1](percept)
+            raw = self.cell_mlp[-1](feats)
+            death_prob = torch.sigmoid(self.death_head(feats).squeeze(-1))
+        else:
+            raw = self.cell_mlp(percept)
 
         c = self.channels
         dh = 0.40 * torch.tanh(raw[..., :c])
@@ -270,6 +291,30 @@ class MitosisNCA(nn.Module):
         h_next = torch.cat([coord_next, h_chem], dim=-1)
         alive_next = alive.clone()
         mass_next = mass.clone()
+
+        # Apoptosis: hard mask (positions carry the gradient); freed slots are reusable by births
+        # below (they pick free slots from the post-death `alive`). Never kills below 8 cells.
+        if self.death_p > 0.0 or self.death_logit:
+            if self._low is None or self._low.shape != alive.shape:
+                self._low = torch.zeros_like(alive)
+            low = ((dna_stencil[..., 0] < self.death_p) & (alive > 0.5)).to(alive.dtype)
+            self._low = (self._low + 1.0) * low
+            dies = self._low >= self.death_k if self.death_p > 0.0 else low < 0.0
+            if self.death_logit:
+                dies = dies | ((death_prob > 0.5) & (alive > 0.5))
+            dies = dies & (alive.sum(dim=1, keepdim=True) > 8.0)
+            dies_f = dies.to(alive.dtype)
+            keep = 1.0 - dies_f
+            if self.death_logit:  # value 1 - dies, gradient flows into death_prob via mass
+                keep = keep + death_prob.detach() - death_prob
+            self._low = self._low.detach() * (1.0 - dies_f)
+            self.last_deaths = dies_f.sum().detach()  # tensor (no host sync), for logging
+            hard_keep = 1.0 - dies_f
+            alive_next = alive * hard_keep
+            alive = alive_next.clone()  # parents/free slots below see the post-death state
+            mass_next = mass * keep
+            pos_next = pos_next * hard_keep.unsqueeze(-1)
+            h_next = h_next * hard_keep.unsqueeze(-1)
 
         # True Mitosis: living cells with div_prob > 0.5 bud daughter cells into dormant slots
         total_births = 0

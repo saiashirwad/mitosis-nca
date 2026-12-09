@@ -259,13 +259,17 @@ def load_models(ckpt: Path, device: torch.device) -> Models:
         sigma_far=g("sigma_far", 0.52),
         repel_r=g("repel_r", 0.14),
         chemotaxis=g("chemotaxis", 0.0),
+        death_p=g("death_p", 0.0),
+        death_k=g("death_k", 6),
+        death_logit=bool(m.get("death_logit", False)),
     )
     enc.load_state_dict(raw["encoder"])
     dfd.load_state_dict(raw["dna_field"])
-    nca.load_state_dict(raw["nca"])
+    nca.load_state_dict(raw["nca"])  # strict: a death_logit checkpoint carries death_head
     for x in (enc, dfd, nca):
         x.to(device).eval()
-    meta = {k: m.get(k) for k in ("sigma_near", "sigma_far", "repel_r", "chemotaxis")}
+    keys = ("sigma_near", "sigma_far", "repel_r", "chemotaxis", "death_p", "death_k", "death_logit")
+    meta = {k: m.get(k) for k in keys}
     return Models(enc, dfd, nca, meta)
 
 

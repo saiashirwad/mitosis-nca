@@ -104,10 +104,18 @@ class Train3DConfig:
     ot_weight: float = 0.0
     """Weight of the Sinkhorn optimal-transport loss added to Chamfer (penalises blobs)."""
     """Cells drift up the DNAField occupancy gradient by this much per step (stored in checkpoint)."""
+    death_p: float = 0.0
+    """Apoptosis: a cell dies when field occupancy at its position stays below this for death_k steps (0 = off)."""
+    death_k: int = 6
+    """Consecutive low-occupancy steps before a cell dies."""
+    death_logit: bool = False
+    """Also learn a per-cell death logit (extra zero-init head; init-from loads with strict=False)."""
     val_steps: int = 90
     """Rollout length for validation (browser runs indefinitely; 90 checks the shape holds)."""
     n_val: int = 12
     """Procedural validation shapes (drawn from VAL_SEED; held-out/test shapes are never in validation)."""
+    select_best: bool = True
+    """Save the best-on-validation weights (incl. the initial ones); False saves the final step."""
     bench_seeds: int = 1
     """Seeds for the end-of-training bench (scripts/bench.py pipeline); 0 skips it."""
 
@@ -245,13 +253,17 @@ def main() -> None:
         sigma_far=cfg.sigma_far,
         repel_r=cfg.repel_r,
         chemotaxis=cfg.chemotaxis,
+        death_p=cfg.death_p,
+        death_k=cfg.death_k,
+        death_logit=cfg.death_logit,
     ).to(device)
 
     if cfg.init_from is not None:
         raw = torch.load(cfg.init_from, map_location="cpu", weights_only=False)
         encoder.load_state_dict(raw["encoder"])
         dna_field.load_state_dict(raw["dna_field"])
-        nca.load_state_dict(raw["nca"])
+        missing, unexpected = nca.load_state_dict(raw["nca"], strict=False)
+        assert not unexpected and all(k.startswith("death_head") for k in missing), (missing, unexpected)
         print(f"Fine-tuning from {cfg.init_from} (Stage-A pre-training skipped)", flush=True)
 
     dev_label = torch.cuda.get_device_name(0) if device.type == "cuda" else str(device)
@@ -432,7 +444,7 @@ def main() -> None:
         torch.mps.synchronize()
     train_s = time.perf_counter() - t0
 
-    if best_state is not None:
+    if best_state is not None and cfg.select_best:
         encoder.load_state_dict(best_state["encoder"])
         dna_field.load_state_dict(best_state["dna_field"])
         nca.load_state_dict(best_state["nca"])
