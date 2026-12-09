@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 
 class ShapeEncoder(nn.Module):
@@ -108,6 +109,7 @@ class MitosisNCA(nn.Module):
         death_p: float = 0.0,
         death_k: int = 6,
         death_logit: bool = False,
+        length_scale: float = 1.0,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -141,6 +143,11 @@ class MitosisNCA(nn.Module):
         self.death_logit = death_logit
         self.last_deaths: torch.Tensor | None = None
         self._low: torch.Tensor | None = None  # per-cell consecutive-low-occupancy counter
+        # Cell-spacing scale (256 / N)^(1/3) for N-cell runs. Every physical length (kernels,
+        # repulsion radius, probe offset, bud distance, step sizes) is multiplied by it, and the
+        # network inputs that carry absolute length (Hox coords) are divided by it, so the MLP sees
+        # the same numbers as at 256 cells. 1.0 reproduces the original dynamics exactly.
+        self.length_scale = length_scale
 
         # [h, mean_near, mean_far, grad_near, grad_far, log1p(dens), local_coord, dna_stencil, dna]
         stencil_dim = 1 + 2 * dim
@@ -209,7 +216,7 @@ class MitosisNCA(nn.Module):
         occ = torch.sigmoid(dna_field(pts, dna))  # (B, K)
         d = pts.unsqueeze(1) - pos.unsqueeze(2)  # (B, N, K, D), pos -> point
         d2 = (d * d).sum(dim=-1)  # (B, N, K)
-        dens = (torch.exp(-d2 / (2.0 * self.fill_sigma**2)) * alive.unsqueeze(-1)).sum(dim=1)
+        dens = (torch.exp(-d2 / (2.0 * (self.length_scale * self.fill_sigma) ** 2)) * alive.unsqueeze(-1)).sum(dim=1)
         weight = F.relu(occ - (dens / self.fill_rho).clamp(max=1.0))  # (B, K)
         unit = d / (d2.sqrt().unsqueeze(-1) + 1e-3)
         return (weight.unsqueeze(1).unsqueeze(-1) * unit).sum(dim=2) / self.fill_k
@@ -228,6 +235,8 @@ class MitosisNCA(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
         bsz, n_slots, dim = pos.shape
         device = pos.device
+        s = self.length_scale
+        sigma_near, sigma_far, repel_r = s * self.sigma_near, s * self.sigma_far, s * self.repel_r
 
         # Pairwise displacement r[b, i, j] = pos[b, j] - pos[b, i]
         r = pos.unsqueeze(1) - pos.unsqueeze(2)  # (B, N, N, D)
@@ -239,22 +248,24 @@ class MitosisNCA(nn.Module):
         alive_j = alive.unsqueeze(1)  # (B, 1, N)
 
         # Two-scale morphogen perception (short-range local boundary + medium-range body plan)
-        w_near = torch.exp(-d2 / (2.0 * self.sigma_near * self.sigma_near)) * alive_j * not_self
-        w_far = torch.exp(-d2 / (2.0 * self.sigma_far * self.sigma_far)) * alive_j * not_self
+        w_near = torch.exp(-d2 / (2.0 * sigma_near * sigma_near)) * alive_j * not_self
+        w_far = torch.exp(-d2 / (2.0 * sigma_far * sigma_far)) * alive_j * not_self
         ws_near = w_near.sum(dim=-1, keepdim=True)
         ws_far = w_far.sum(dim=-1, keepdim=True)
         inv_near = 1.0 / (ws_near + 0.25)
         inv_far = 1.0 / (ws_far + 0.25)
 
-        mean_near = torch.bmm(w_near, h) * inv_near
-        mean_far = torch.bmm(w_far, h) * inv_far
+        # Perceived chemistry: Hox-coordinate channels rescaled to the 256-cell length unit.
+        h_p = h if s == 1.0 else torch.cat([h[..., :dim] / s, h[..., dim:]], dim=-1)
+        mean_near = torch.bmm(w_near, h_p) * inv_near
+        mean_far = torch.bmm(w_far, h_p) * inv_far
         dir_unit = r / (dist.unsqueeze(-1) + 1e-4)  # (B, N, N, D)
 
         grads: list[torch.Tensor] = []
         for axis in range(dim):
-            grads.append(torch.bmm(w_near * dir_unit[..., axis], h) * inv_near)
+            grads.append(torch.bmm(w_near * dir_unit[..., axis], h_p) * inv_near)
         for axis in range(dim):
-            grads.append(torch.bmm(w_far * dir_unit[..., axis], h) * inv_far)
+            grads.append(torch.bmm(w_far * dir_unit[..., axis], h_p) * inv_far)
 
         # Local Hox body-plan coordinates stored in h[..., :dim]:
         # Purely local, translation-invariant relative frame reconciled via neighbor displacements
@@ -270,7 +281,7 @@ class MitosisNCA(nn.Module):
 
         # Each cell reads its own DNA at its local Hox coordinate + tiny +/- stencil offsets
         # (purely local biological gene-expression readout: "should tissue exist right next to me?")
-        probe_d = 0.14
+        probe_d = 0.14 * s
         probes: list[torch.Tensor] = [torch.sigmoid(dna_field(local_coord, dna)).unsqueeze(-1)]
         for axis in range(dim):
             offset = torch.zeros_like(local_coord)
@@ -282,13 +293,13 @@ class MitosisNCA(nn.Module):
         dna_exp = dna.unsqueeze(1).expand(bsz, n_slots, self.dna_dim)
         percept = torch.cat(
             [
-                h,
+                h_p,
                 mean_near,
                 mean_far,
                 *grads,
                 torch.log1p(ws_near),
                 torch.log1p(ws_far),
-                local_coord,
+                local_coord / s,
                 dna_stencil,
                 dna_exp,
             ],
@@ -303,13 +314,13 @@ class MitosisNCA(nn.Module):
 
         c = self.channels
         dh = 0.40 * torch.tanh(raw[..., :c])
-        dpos = 0.08 * torch.tanh(raw[..., c : c + dim])
+        dpos = 0.08 * s * torch.tanh(raw[..., c : c + dim])
         div_logit = raw[..., c + dim]
         div_dir = F.normalize(raw[..., c + dim + 1 : c + 2 * dim + 1] + 1e-4, dim=-1)
         bud_dh = 0.35 * torch.tanh(raw[..., c + 2 * dim + 1 :])
 
         # Short-range steric cell-membrane repulsion prevents collapse
-        rep_mag = F.relu(self.repel_r - dist) * alive_j * not_self
+        rep_mag = F.relu(repel_r - dist) * alive_j * not_self
         f_rep = -(rep_mag.unsqueeze(-1) * dir_unit).sum(dim=2)  # (B, N, D)
 
         if self.training and fire_rate < 1.0:
@@ -324,7 +335,7 @@ class MitosisNCA(nn.Module):
         ) * (1.0 - dna_stencil[..., :1])
         long_range = torch.zeros_like(chemo)
         if self.lr_chemo > 0.0:
-            for rad in self.lr_radii:
+            for rad in (s * r_ for r_ in self.lr_radii):
                 for axis in range(dim):
                     offset = torch.zeros_like(local_coord)
                     offset[..., axis] = rad
@@ -339,7 +350,7 @@ class MitosisNCA(nn.Module):
                 pull = pull * (1.0 - self.fill_gate * dna_stencil[..., :1])
             long_range = long_range + self.fill_attract * pull
         step_disp = (
-            dpos * upd_mask + 0.28 * f_rep + self.chemotaxis * chemo + long_range + soft_wall
+            dpos * upd_mask + 0.28 * f_rep + s * self.chemotaxis * chemo + s * long_range + soft_wall
         ) * alive_col
         pos_next = (pos + step_disp) * alive_col
 
@@ -398,7 +409,7 @@ class MitosisNCA(nn.Module):
                 children = free_slots[:k]
 
                 # Daughter inherits parent's local Hox coord + relative bud offset
-                bud_offset = 0.095 * div_dir[b, parents]
+                bud_offset = 0.095 * s * div_dir[b, parents]
                 pos_out[b, children] = pos_next[b, parents] + bud_offset
                 child_h = h_next[b, parents] + bud_dh[b, parents]
                 child_h[:, :dim] = h_next[b, parents, :dim] + bud_offset
@@ -425,9 +436,26 @@ class MitosisNCA(nn.Module):
         steps: int,
         max_births: int = 8,
         fire_rate: float = 0.85,
+        checkpoint: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """checkpoint: recompute each tick in backward (memory ~ one tick; ~+30% time)."""
         births = 0
         for _ in range(steps):
+            if checkpoint and torch.is_grad_enabled():
+                nb: list[int] = []
+
+                def tick(p, hh, a, m, z, nb=nb):
+                    out = self.step(
+                        p, hh, a, m, z, dna_field, max_births=max_births, fire_rate=fire_rate
+                    )
+                    nb[:] = [out[4]]
+                    return out[:4]
+
+                pos, h, alive, mass = torch.utils.checkpoint.checkpoint(
+                    tick, pos, h, alive, mass, dna, use_reentrant=False
+                )
+                births += nb[0]
+                continue
             pos, h, alive, mass, b_step = self.step(
                 pos,
                 h,
