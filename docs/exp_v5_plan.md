@@ -21,3 +21,23 @@ C. Training changes, one at a time, each a run + bench:
    C3 on-the-fly + surface-sampled data, broader families;
    C4 drop/meta-learn z & field init if B shows z is unused.
 D. Ship the best: export weights, mirror any dynamics change in web/ (WGSL/TS), README update.
+
+
+## Colab GPU jobs (scripts/colab_job.sh)
+
+Needs the `colab` CLI (authenticated). Code goes to /content/mnca on the VM (working tree of src, scripts,
+assets, pyproject.toml, uv.lock, incl. uncommitted edits, plus any `-i` files); runs land in /content/mnca/runs.
+trackio is not installed on the VM (train_3d.py already falls back to no logging); `COLAB_TRACKIO=1` installs it.
+
+```bash
+# start (creates the session if missing: L4, falls back to T4; job runs detached via nohup)
+scripts/colab_job.sh start -s mnca-a -r v5_C1 -i runs/v4_ptsG/model.pt [-i runs/cache/x.pt] -- \
+  python scripts/train_3d.py --run-name v5_C1 --init-from runs/v4_ptsG/model.pt --steps 800 ...
+scripts/colab_job.sh status -s mnca-a -r v5_C1 [-n 40]   # RUNNING / DONE exit=N, log tail, GPU util
+scripts/colab_job.sh fetch  -s mnca-a -r v5_C1           # runs/v5_C1/ + runs/logs/v5_C1.log -> local runs/
+scripts/colab_job.sh stop   -s mnca-a                    # always stop: idle VMs burn compute units
+```
+Use the same name for `-r` and train_3d's `--run-name` (fetch grabs runs/<RUN>/). For bench.py pass
+`--out runs/<RUN>/bench.json`. One session = one GPU = one job at a time; use several sessions for parallel
+experiments. train_3d.py picks cuda automatically. Do not rely on a session surviving a day; fetch results.
+Measured speed (L4 vs M5): see docs/exp_v5_log.md "Colab timing".

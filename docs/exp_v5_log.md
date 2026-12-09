@@ -216,3 +216,29 @@ n_cells is 256 (pool cap) for every config, so birth counts carry no information
 - **C4 drop / meta-learn z: low-risk, modest value.** The NCA barely uses z, so z can be removed from the NCA
   input (48 fewer inputs, smaller shader). Keep the encoder only as field-init (+6% quality, ~2x faster
   fit); could meta-learn the field init instead. Do not expect a score gain from it.
+
+
+## Colab timing (L4 vs local MPS), infra: scripts/colab_job.sh
+What changed: only added scripts/colab_job.sh (no model/training logic). VM: Colab L4 (22 GB), torch 2.14 cu130.
+Command (per batch size b in 12 32 64, 60 steps, one run each, so n=1 per cell; start/stop timing noise unquantified):
+`scripts/colab_job.sh start -s mnca-probe -r timing -i runs/v4_ptsG/model.pt -- 'python scripts/train_3d.py --init-from runs/v4_ptsG/model.pt --steps 60 --t-grow 45 --fire-rate 1.0 --max-births-train 12 --point-field --val-every 1000 --bench-seeds 0 --run-name timing_b$b --batch-size $b'`
+sec/step = (t@step50 - t@step1)/49 from the training log (excludes startup/val).
+
+| device | batch | sec/step | sec/sample | peak mem |
+| :--- | :---: | :---: | :---: | :---: |
+| M5 MPS (runs_v4_ptsG.log, batch not recorded in log, ~12 assumed) | ? | 1.80 | - | - |
+| L4 | 12 | 1.66 | 0.138 | ~5 GB |
+| L4 | 32 | 3.23 | 0.101 | ~13 GB |
+| L4 | 64 | OOM (22 GB) | - | >22 GB |
+
+(The old "~1.6 s/step" for MPS is 1.80 by this formula on the same log; the MPS run overlapped other jobs, so treat as rough.)
+Verdict: L4 is NOT faster per step than the M5 (1.66 vs ~1.8, similar), and batch is not free: batch 32 costs 1.95x
+the time of batch 12 for 2.7x samples (1.37x throughput). GPU util was only ~18% at b12 (python/launch-bound) and ~48% at b32.
+Batch 64 does not fit. Value of Colab = running extra experiments in parallel, not speed. For more throughput use batch ~32 max.
+
+## Colab bench check
+`scripts/colab_job.sh start ... -r bench_ptsG -i runs/v4_ptsG/model.pt -- 'python scripts/bench.py --ckpt runs/v4_ptsG/model.pt --seeds 3 --out runs/bench_ptsG/bench.json'` (cuda, 68 s; local MPS ~25-50 s).
+v4_ptsG mean chamfer all: CUDA 0.0553 vs MPS 0.0544 (readme4 0.0494 vs 0.0487; ood 0.0591 vs 0.0581; twoblobs 0.1367 vs 0.1327).
+Per-shape seed std is ~0.0005-0.004, so the ~0.001 device gap is ~1-2 sigma on the mean: roughly equal, but chaotic rollouts are not
+bit-identical across devices, so only compare numbers measured on the same device. Fetch path (runs/<RUN>/ + log) verified end to end.
+Session mnca-probe stopped; `colab sessions` shows none.
