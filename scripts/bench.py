@@ -32,6 +32,7 @@ from mitosis_nca.model import (
     MitosisNCA,
     PointCloudField,
     ShapeEncoder,
+    adaptive_repel_r,
     dna_field_loss,
     weighted_chamfer_loss,
 )
@@ -259,13 +260,24 @@ def load_models(ckpt: Path, device: torch.device) -> Models:
         sigma_far=g("sigma_far", 0.52),
         repel_r=g("repel_r", 0.14),
         chemotaxis=g("chemotaxis", 0.0),
+        death_p=g("death_p", 0.0),
+        death_k=g("death_k", 6),
+        death_logit=bool(m.get("death_logit", False)),
     )
     enc.load_state_dict(raw["encoder"])
     dfd.load_state_dict(raw["dna_field"])
-    nca.load_state_dict(raw["nca"])
+    nca.load_state_dict(raw["nca"])  # strict: a death_logit checkpoint carries death_head
     for x in (enc, dfd, nca):
         x.to(device).eval()
-    meta = {k: m.get(k) for k in ("sigma_near", "sigma_far", "repel_r", "chemotaxis")}
+    for k in ("lr_chemo", "fill_attract", "fill_rho", "fill_k", "fill_gate"):  # opt-in long-range terms (default off)
+        if m.get(k) is not None:
+            setattr(nca, k, float(m[k]))
+    if m.get("fill_k") is not None:
+        nca.fill_k = int(m["fill_k"])
+    keys = ("sigma_near", "sigma_far", "repel_r", "chemotaxis", "death_p", "death_k", "death_logit")
+    meta = {k: m.get(k) for k in keys}
+    meta["max_cells"] = int(m.get("max_cells") or N_INPUT)
+    meta["length_scale"] = m.get("length_scale")  # None -> derived from max_cells
     return Models(enc, dfd, nca, meta)
 
 
@@ -355,10 +367,11 @@ def grow(
     state=None,
     max_births: int = 12,
     fire_rate: float = 1.0,
+    max_cells: int = N_INPUT,
 ):
     """Roll the NCA. state=None starts from the single seed cell. Returns (pos, h, alive, mass)."""
     if state is None:
-        state = nca.init_embryo(1, N_INPUT, z.device)
+        state = nca.init_embryo(1, max_cells, z.device)
     pos, h, alive, mass, _ = nca.rollout(
         *state, z, field, steps=steps, max_births=max_births, fire_rate=fire_rate
     )
@@ -454,12 +467,26 @@ class RunOpts:
     steps: int = 90
     fit_steps: int = 600
     regrow_steps: int = REGROW_STEPS
-    max_births: int = 12
+    max_births: int | None = None
+    """Births per tick. None -> 12 * max_cells / 256 (12 at 256, the browser value)."""
+    max_cells: int | None = None
+    """Cell pool / noise-floor size N. None -> the checkpoint's max_cells (256 for v4 ckpts)."""
+    length_scale: float | None = None
+    """None -> checkpoint's, else (256 / N)^(1/3). Multiplies all physics lengths (see model.py)."""
+    sigma_near: float | None = None
+    sigma_far: float | None = None
+    repel_r: float | None = None
+    """Override the checkpoint's BASE constants (still multiplied by length_scale)."""
     fire_rate: float = 1.0
     z_noise: float = 0.0
     """Std of noise added to the encoder z before the fit (browser: 0)."""
     field_mode: str = "fit"
-    """'fit' = browser pipeline; 'frozen' = un-fitted DNAField; 'points' = PointCloudField."""
+    """'fit' = browser pipeline; 'frozen' = un-fitted DNAField; 'points' = PointCloudField on the
+    256 input points (no fit; shippable); 'oracle' = PointCloudField on the dense reference
+    (upper bound, NOT shippable)."""
+    pc_radius: float = 0.095
+    pc_width: float = 0.05
+    """PointCloudField radius / width (the training values are the defaults)."""
     nca_mode: str = "learned"
     """'learned' = the checkpoint's NCA; 'physics' = RandomDivMLP baseline (ablation B1)."""
     nca_z: str = "fit"
@@ -467,9 +494,45 @@ class RunOpts:
     The field always uses the fitted z (ablation B2)."""
     z_init: str = "enc"
     """Start of the genome fit: 'enc' = encoder z (default) or 'mean' = mean pool z (B3)."""
+    lr_chemo: float | None = None
+    """Override MitosisNCA.lr_chemo (None = checkpoint's, default 0)."""
+    fill_attract: float | None = None
+    """Override MitosisNCA.fill_attract (attraction to under-filled tissue; None = checkpoint's)."""
+    fill_rho: float | None = None
+    """Override MitosisNCA.fill_rho (cell density that counts as filled)."""
+    fill_k: int | None = None
+    """Override MitosisNCA.fill_k (random probe points per step)."""
+    fill_gate: float | None = None
+    """Override MitosisNCA.fill_gate (1 = scale the pull by 1 - own field occupancy)."""
+    death_p: float | None = None
+    """Override MitosisNCA.death_p (apoptosis occupancy threshold; None = checkpoint's, 0 = off)."""
+    death_k: int | None = None
+    """Override MitosisNCA.death_k (consecutive low-occupancy steps before death)."""
     seed_mode: str = "origin"
     """'origin' (default), 'centroid' (input point nearest the input centroid), 'maxfield'
     (grid point of max fitted-field logit) (B4)."""
+    adapt_c: float | None = None
+    """C9a adaptive spacing: repel_r = adapt_c * mean NN distance of the 256 input points, clamped
+    to [adapt_lo, adapt_hi] (None = off, fixed checkpoint repel_r)."""
+    adapt_lo: float = 0.06
+    adapt_hi: float = 0.14
+    adapt_fill: bool = False
+    """Also scale fill_sigma by the adapted repel_r / checkpoint repel_r."""
+
+
+def resolve_physics(models: Models, opts: RunOpts) -> tuple[MitosisNCA, int, int, float]:
+    """(nca copy with scaled physics, N cells, births per tick, length scale). 256 -> unchanged."""
+    n = opts.max_cells or models.meta.get("max_cells") or N_INPUT
+    ck_n = models.meta.get("max_cells") or N_INPUT
+    ck_s = models.meta.get("length_scale") if n == ck_n else None
+    s = opts.length_scale or ck_s or (N_INPUT / n) ** (1 / 3)
+    births = opts.max_births or max(1, round(12 * n / N_INPUT))
+    nca = copy.deepcopy(models.nca)
+    nca.length_scale = float(s)
+    for k in ("sigma_near", "sigma_far", "repel_r"):
+        if getattr(opts, k) is not None:
+            setattr(nca, k, getattr(opts, k))
+    return nca, int(n), int(births), float(s)
 
 
 def run_shape(
@@ -502,13 +565,24 @@ def run_shape(
     elif opts.field_mode == "fit":
         fld, zf = fit_genome(models.dfd, z0, inp, opts.fit_steps)
     elif opts.field_mode == "points":
-        fld, zf = PointCloudField(inp), z0
+        fld, zf = PointCloudField(inp, opts.pc_radius, opts.pc_width), z0
+    elif opts.field_mode == "oracle":
+        fld, zf = PointCloudField(ref.unsqueeze(0), opts.pc_radius, opts.pc_width), z0
     else:
         fld, zf = models.dfd, z0
-    nca, fz, ffld = models.nca, zf, fld
+    nca, n_cells, max_births, _ = resolve_physics(models, opts)
+    fz, ffld = zf, fld
+    for k in ("lr_chemo", "fill_attract", "fill_rho", "fill_k", "fill_gate", "death_p", "death_k"):
+        if getattr(opts, k) is not None:
+            setattr(nca, k, getattr(opts, k))
     if opts.nca_z != "fit":
         fz = torch.zeros_like(zf) if opts.nca_z == "zero" else train_pool_mean_z(models).to(dev)
         ffld = BoundField(fld, zf)
+    if opts.adapt_c is not None:
+        base_r = nca.repel_r
+        nca.repel_r = adaptive_repel_r(inp[0], opts.adapt_c, opts.adapt_lo, opts.adapt_hi)
+        if opts.adapt_fill:
+            nca.fill_sigma = nca.fill_sigma * nca.repel_r / base_r
     seed_pos = None
     if opts.seed_mode == "centroid":
         c = inp[0].mean(dim=0, keepdim=True)
@@ -517,34 +591,35 @@ def run_shape(
         seed_pos = max_field_point(fld, zf)
     if seed_pos is not None:
         out_seed = [round(float(v), 3) for v in seed_pos]
-    state0 = nca.init_embryo(1, N_INPUT, dev, seed_pos=seed_pos)
+    state0 = nca.init_embryo(1, n_cells, dev, seed_pos=seed_pos)
     sched1: list[int] = []
     sched2: list[int] = []
     if opts.nca_mode == "physics":
         # Record the learned NCA's per-step births on this field, then replay them randomly.
         st = grow_loop(
-            nca, ffld, fz, opts.steps, state0, opts.max_births, opts.fire_rate, record=sched1
+            nca, ffld, fz, opts.steps, state0, max_births, opts.fire_rate, record=sched1
         )
         grow_loop(
-            nca, ffld, fz, opts.regrow_steps, amputate_x(st), opts.max_births, opts.fire_rate,
+            nca, ffld, fz, opts.regrow_steps, amputate_x(st), max_births, opts.fire_rate,
             record=sched2,
         )
         nca = copy.deepcopy(nca)
         nca.cell_mlp = RandomDivMLP(nca.channels, nca.dim)
         state = grow_loop(
-            nca, ffld, fz, opts.steps, state0, opts.max_births, opts.fire_rate, births=sched1
+            nca, ffld, fz, opts.steps, state0, max_births, opts.fire_rate, births=sched1
         )
     else:
-        state = grow_loop(nca, ffld, fz, opts.steps, state0, opts.max_births, opts.fire_rate)
+        state = grow_loop(nca, ffld, fz, opts.steps, state0, max_births, opts.fire_rate)
     pos, _, alive, mass = state
     live = alive[0] > 0.5
     out = cloud_metrics(pos[0][live], ref, shape.thr)
     out["legacy"] = _legacy(pos, alive, mass, inp)
     out["n_cells"] = int(live.sum())
+    out["repel_r"] = nca.repel_r
     cut = amputate_x(state)
     out["n_after_cut"] = int((cut[2][0] > 0.5).sum())
     rg = grow_loop(
-        nca, ffld, fz, opts.regrow_steps, cut, opts.max_births, opts.fire_rate,
+        nca, ffld, fz, opts.regrow_steps, cut, max_births, opts.fire_rate,
         births=sched2 if opts.nca_mode == "physics" else None,
     )
     rlive = rg[2][0] > 0.5
@@ -558,8 +633,8 @@ def run_shape(
     return out
 
 
-def noise_floor(shape: TestShape, draws: int = 10) -> dict[str, float]:
-    """A perfect model's score: 256 points drawn from the dense reference, scored like model cells.
+def noise_floor(shape: TestShape, draws: int = 10, n: int = N_INPUT) -> dict[str, float]:
+    """A perfect model's score: n (default 256) points drawn from the dense reference.
 
     iid draw (the spec) and farthest-point draw (what a well-spread 256-cell model could reach).
     The drawn points are removed from the reference first so they do not match themselves.
@@ -571,16 +646,17 @@ def noise_floor(shape: TestShape, draws: int = 10) -> dict[str, float]:
     for kind in ("iid", "fps"):
         for _ in range(draws):
             if kind == "iid":
-                idx = rng.choice(len(ref), N_INPUT, replace=False)
+                idx = rng.choice(len(ref), n, replace=False)
             else:
-                sub = rng.choice(len(ref), 2048, replace=False)
-                first = _fps_3d(shape.ref[sub][rng.permutation(2048)], N_INPUT)
+                n_sub = min(len(ref), max(2048, 4 * n))
+                sub = rng.choice(len(ref), n_sub, replace=False)
+                first = _fps_3d(shape.ref[sub][rng.permutation(n_sub)], n)
                 idx = sub[torch.cdist(torch.from_numpy(first), ref[sub]).argmin(dim=1).numpy()]
             keep = np.ones(len(ref), bool)
             keep[idx] = False
             cells = ref[idx]
             m = cloud_metrics(cells, ref[keep], shape.thr)
-            ones = torch.ones(1, N_INPUT)
+            ones = torch.ones(1, n)
             m["legacy"] = _legacy(cells.unsqueeze(0), ones, ones, inp)
             suffix = "" if kind == "iid" else "_fps"
             for k, v in m.items():
@@ -604,12 +680,16 @@ def run_bench(
     """Run the whole test set. RNG state of the caller is preserved. Returns a JSON-able dict."""
     opts = opts or RunOpts()
     t0 = time.perf_counter()
-    res: dict = {"bench_version": BENCH_VERSION, "opts": asdict(opts), "seeds": seeds, "shapes": {}}
+    _, n_cells, max_births, scale = resolve_physics(models, opts)
+    res: dict = {
+        "bench_version": BENCH_VERSION, "opts": asdict(opts), "seeds": seeds, "shapes": {},
+        "resolved": {"max_cells": n_cells, "max_births": max_births, "length_scale": scale},
+    }
     with preserve_rng():
         for name, shape in build_test_set(names).items():
             runs = [run_shape(models, shape, s, opts) for s in range(seeds)]
             entry = {
-                "floor": noise_floor(shape),
+                "floor": noise_floor(shape, n=n_cells),
                 "spacing": shape.spacing,
                 "thr": shape.thr,
                 "runs": runs,
@@ -706,10 +786,47 @@ class BenchConfig:
     """z fed to the NCA: 'fit' (default), 'zero' (B2) or 'mean' (B2b)."""
     z_init: str = "enc"
     """Genome-fit start: 'enc' (default) or 'mean' pool z (B3)."""
+    field_mode: str = "fit"
+    """'fit' (browser pipeline), 'points' (PointCloudField from the 256 input points, no fit),
+    'oracle' (PointCloudField from the dense reference; upper bound only), 'frozen'."""
+    pc_radius: float = 0.095
+    pc_width: float = 0.05
     seed_mode: str = "origin"
     """Seed position: 'origin' (default), 'centroid', 'maxfield' (B4)."""
+    adapt_c: float | None = None
+    """C9a adaptive spacing: repel_r = adapt_c * mean NN dist of the input points (None = off)."""
+    adapt_lo: float = 0.06
+    adapt_hi: float = 0.14
+    """Clamp range of the adapted repel_r."""
+    adapt_fill: bool = False
+    """Also scale fill_sigma by adapted repel_r / checkpoint repel_r."""
+    lr_chemo: float | None = None
+    """Multi-scale chemotaxis strength (radii 0.3, 0.6); None = checkpoint's (default 0 = off)."""
+    fill_attract: float | None = None
+    """Attraction to under-filled tissue strength; None = checkpoint's (default 0 = off)."""
+    fill_rho: float | None = None
+    """Cell density counted as filled for fill_attract (model default 3.0)."""
+    fill_k: int | None = None
+    """Random probe points per step for fill_attract (model default 32)."""
+    fill_gate: float | None = None
+    """1 = scale the fill pull by (1 - own field occupancy) (model default 0)."""
+    death_p: float | None = None
+    """Apoptosis occupancy threshold override (model default 0 = off)."""
+    death_k: int | None = None
+    """Apoptosis consecutive-low-steps override (model default 6)."""
     shapes: list[str] | None = None
     """Subset of shapes (default all 10)."""
+    max_cells: int | None = None
+    """Cells N to grow and noise-floor size (default: the checkpoint's, 256 for v4/v5-C1 ckpts)."""
+    length_scale: float | None = None
+    """Physics length scale (default (256/N)^(1/3); the checkpoint's wins when N matches it)."""
+    max_births: int | None = None
+    """Births per tick (default 12 * N / 256)."""
+    sigma_near: float | None = None
+    sigma_far: float | None = None
+    repel_r: float | None = None
+    """Base-constant overrides (still multiplied by length_scale)."""
+    regrow_steps: int = REGROW_STEPS
     out: Path | None = None
     """JSON output path (default runs/bench/<ckpt dir name>.json)."""
 
@@ -725,7 +842,28 @@ def main() -> None:
         nca_mode=cfg.nca_mode,
         nca_z=cfg.nca_z,
         z_init=cfg.z_init,
+        field_mode=cfg.field_mode,
+        pc_radius=cfg.pc_radius,
+        pc_width=cfg.pc_width,
         seed_mode=cfg.seed_mode,
+        adapt_c=cfg.adapt_c,
+        adapt_lo=cfg.adapt_lo,
+        adapt_hi=cfg.adapt_hi,
+        adapt_fill=cfg.adapt_fill,
+        lr_chemo=cfg.lr_chemo,
+        fill_attract=cfg.fill_attract,
+        fill_rho=cfg.fill_rho,
+        fill_k=cfg.fill_k,
+        fill_gate=cfg.fill_gate,
+        death_p=cfg.death_p,
+        death_k=cfg.death_k,
+        max_cells=cfg.max_cells,
+        length_scale=cfg.length_scale,
+        max_births=cfg.max_births,
+        sigma_near=cfg.sigma_near,
+        sigma_far=cfg.sigma_far,
+        repel_r=cfg.repel_r,
+        regrow_steps=cfg.regrow_steps,
     )
     print(f"bench {BENCH_VERSION} ckpt={cfg.ckpt} device={dev} physics={models.meta}", flush=True)
     res = run_bench(models, cfg.seeds, opts, names=cfg.shapes)
