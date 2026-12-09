@@ -155,6 +155,17 @@ def sample_procedural_3d_shape(n: int, rng: np.random.Generator) -> np.ndarray:
     return _sample_sdf_3d(inside, n, rng)
 
 
+def starfish3d_inside(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+    r_xy = np.hypot(x, y)
+    a = np.arctan2(y, x)
+    lim = 0.42 + 0.38 * np.cos(5 * a - np.pi / 2)
+    return (r_xy < lim) & (np.abs(z) < 0.22 * np.clip(1.0 - 0.45 * r_xy, 0.35, 1.0))
+
+
+def torus_inside(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+    return np.hypot(np.hypot(x, y) - 0.56, z) < 0.22
+
+
 def _fps_3d(pts: np.ndarray, k: int) -> np.ndarray:
     n = len(pts)
     if n <= k:
@@ -183,18 +194,5 @@ def sample_heldout_3d_shape(
             return (sub * 0.85).astype(np.float32)
 
     if name == "starfish3d":
-
-        def inside(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
-            r_xy = np.hypot(x, y)
-            a = np.arctan2(y, x)
-            lim = 0.42 + 0.38 * np.cos(5 * a - np.pi / 2)
-            return (r_xy < lim) & (np.abs(z) < 0.22 * np.clip(1.0 - 0.45 * r_xy, 0.35, 1.0))
-
-        return _sample_sdf_3d(inside, n, rng)
-
-    # Torus
-    def inside_torus(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
-        r_xy = np.hypot(x, y)
-        return np.hypot(r_xy - 0.56, z) < 0.22
-
-    return _sample_sdf_3d(inside_torus, n, rng)
+        return _sample_sdf_3d(starfish3d_inside, n, rng)
+    return _sample_sdf_3d(torus_inside, n, rng)

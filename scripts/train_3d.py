@@ -1,36 +1,38 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import tyro
 
-from mitosis_nca.model import (
-    PointCloudField,
-    sinkhorn_loss,
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench  # noqa: E402
+
+from mitosis_nca.model import (  # noqa: E402
     DNAField,
     MitosisNCA,
+    PointCloudField,
     ShapeEncoder,
     amputate_batch,
     dna_field_loss,
+    sinkhorn_loss,
     weighted_chamfer_loss,
 )
-from mitosis_nca.shapes3d import _fps_3d, sample_heldout_3d_shape, sample_procedural_3d_shape
+from mitosis_nca.shapes3d import _fps_3d, sample_procedural_3d_shape  # noqa: E402
 
-try:
+try:  # noqa: E402
     import trackio
 except ImportError:
     trackio = None
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+VAL_SEED = 999_001
+"""Validation shapes: procedural-only RNG stream, never equal to a train seed or a bench test seed."""
 
 
 @dataclass
@@ -104,6 +106,10 @@ class Train3DConfig:
     """Cells drift up the DNAField occupancy gradient by this much per step (stored in checkpoint)."""
     val_steps: int = 90
     """Rollout length for validation (browser runs indefinitely; 90 checks the shape holds)."""
+    n_val: int = 12
+    """Procedural validation shapes (drawn from VAL_SEED; held-out/test shapes are never in validation)."""
+    bench_seeds: int = 1
+    """Seeds for the end-of-training bench (scripts/bench.py pipeline); 0 skips it."""
 
 
 def _shellify(pts1024: np.ndarray, n: int) -> np.ndarray:
@@ -180,150 +186,6 @@ def es_refine_dna_3d(
     return best_dna, best_loss
 
 
-@torch.no_grad()
-def eval_unseen_3d(
-    encoder: ShapeEncoder,
-    dna_field: DNAField,
-    nca: MitosisNCA,
-    cfg: Train3DConfig,
-    device: torch.device,
-    out_png: Path,
-) -> dict[str, dict[str, float]]:
-    encoder.eval()
-    dna_field.eval()
-    nca.eval()
-    names = ["starfish3d", "torus", "bunny", "teapot"]
-
-    fig = plt.figure(figsize=(13.5, 13.0), facecolor="#0a0b0f")
-    plt.subplots_adjust(left=0.03, right=0.98, top=0.93, bottom=0.02, wspace=0.05, hspace=0.14)
-    col_titles = [
-        "1. Zero-Shot DNA (1->256)",
-        "2. After 80-Gen ES DNA",
-        "3. 3D Limb Amputated",
-        "4. Regrown via Mitosis",
-    ]
-    report: dict[str, dict[str, float]] = {}
-
-    for row, name in enumerate(names):
-        tgt_np = sample_heldout_3d_shape(name, n=cfg.max_cells, shapes_dir=cfg.shapes_dir, seed=row)
-        tgt = torch.from_numpy(tgt_np).unsqueeze(0).to(device)
-        dna0 = encoder(tgt)
-        fld = PointCloudField(tgt) if cfg.point_field else dna_field
-
-        p0, h0, a0, m0 = nca.init_embryo(1, cfg.max_cells, device)
-        p1, h1, a1, m1, _ = nca.rollout(
-            p0, h0, a0, m0, dna0, fld, steps=45, max_births=12, fire_rate=1.0
-        )
-        ch_zero, _ = weighted_chamfer_loss(p1, a1, m1, tgt)
-
-        dna_es, _ = es_refine_dna_3d(dna_field, dna0, tgt, pop=64, gens=80)
-        pe0, he0, ae0, me0 = nca.init_embryo(1, cfg.max_cells, device)
-        pe1, he1, ae1, me1, _ = nca.rollout(
-            pe0, he0, ae0, me0, dna_es, fld, steps=45, max_births=12, fire_rate=1.0
-        )
-        ch_es, _ = weighted_chamfer_loss(pe1, ae1, me1, tgt)
-
-        live_idx = torch.nonzero(ae1[0] > 0.5, as_tuple=False).squeeze(-1)
-        x_th = torch.quantile(pe1[0, live_idx, 0], 0.65)
-        chopped = live_idx[pe1[0, live_idx, 0] > x_th]
-        pc, hc, ac, mc = pe1.clone(), he1.clone(), ae1.clone(), me1.clone()
-        ac[0, chopped] = 0.0
-        mc[0, chopped] = 0.0
-        hc[0, chopped] = 0.0
-        pc[0, chopped] = 0.0
-        n_chop = int(ac.sum().item())
-
-        pr, hr, ar, mr, births = nca.rollout(
-            pc, hc, ac, mc, dna_es, fld, steps=36, max_births=12, fire_rate=1.0
-        )
-        ch_reg, _ = weighted_chamfer_loss(pr, ar, mr, tgt)
-
-        report[name] = {
-            "chamfer_zeroshot": round(float(ch_zero.item()), 4),
-            "chamfer_es": round(float(ch_es.item()), 4),
-            "chamfer_regrown": round(float(ch_reg.item()), 4),
-            "cells_grown": int(ae1.sum().item()),
-            "cells_after_chop": n_chop,
-            "cells_regrown": int(ar.sum().item()),
-            "regrow_births": int(births),
-        }
-
-        panels = [
-            (p1[0].cpu().numpy(), a1[0].cpu().numpy(), f"ch={ch_zero.item():.3f}"),
-            (pe1[0].cpu().numpy(), ae1[0].cpu().numpy(), f"ch={ch_es.item():.3f}"),
-            (pc[0].cpu().numpy(), ac[0].cpu().numpy(), f"cut -> {n_chop}"),
-            (pr[0].cpu().numpy(), ar[0].cpu().numpy(), f"ch={ch_reg.item():.3f} | +{births}"),
-        ]
-        for col, (pts_c, alive_c, sub) in enumerate(panels):
-            ax = fig.add_subplot(4, 4, row * 4 + col + 1, projection="3d")
-            ax.set_facecolor("#11131a")
-            ax.set_xlim(-0.88, 0.88)
-            ax.set_ylim(-0.88, 0.88)
-            ax.set_zlim(-0.88, 0.88)
-            ax.set_axis_off()
-            if name in ("starfish3d", "torus"):
-                ax.view_init(elev=68, azim=25)
-                ax.scatter(
-                    tgt_np[:, 0],
-                    tgt_np[:, 1],
-                    zs=tgt_np[:, 2],  # type: ignore[arg-type]
-                    s=6,
-                    c="#ffffff",
-                    alpha=0.14,
-                    depthshade=False,
-                )
-                live = pts_c[alive_c > 0.5]
-                col_hex = "#22d3ee" if col == 3 else "#facc15"
-                ax.scatter(
-                    live[:, 0],
-                    live[:, 1],
-                    zs=live[:, 2],  # type: ignore[arg-type]
-                    s=14,
-                    c=col_hex,
-                    alpha=0.92,
-                    depthshade=True,
-                )
-            else:
-                ax.view_init(elev=18, azim=-60)
-                ax.scatter(
-                    tgt_np[:, 0],
-                    tgt_np[:, 2],
-                    zs=tgt_np[:, 1],  # type: ignore[arg-type]
-                    s=6,
-                    c="#ffffff",
-                    alpha=0.14,
-                    depthshade=False,
-                )
-                live = pts_c[alive_c > 0.5]
-                col_hex = "#22d3ee" if col == 3 else "#facc15"
-                ax.scatter(
-                    live[:, 0],
-                    live[:, 2],
-                    zs=live[:, 1],  # type: ignore[arg-type]
-                    s=14,
-                    c=col_hex,
-                    alpha=0.92,
-                    depthshade=True,
-                )
-            title = (
-                f"{col_titles[col]}\n{name.upper()} · {sub}"
-                if row == 0
-                else f"{name.upper()} · {sub}"
-            )
-            ax.set_title(title, color="#e6edf3", fontsize=9, pad=2)
-
-    fig.suptitle(
-        "3D DNA-Conditioned True Mitosis NCA — Unseen 3D Shapes (1 Seed -> Grow -> Chop -> Regrow)",
-        color="#f0f6fc",
-        fontsize=12,
-        fontweight="bold",
-        y=0.975,
-    )
-    fig.savefig(out_png, dpi=150, facecolor=fig.get_facecolor())
-    plt.close(fig)
-    return report
-
-
 def random_rotations(bsz: int, device) -> torch.Tensor:
     a = torch.randn((bsz, 3, 3), device=device)
     q, r = torch.linalg.qr(a)
@@ -342,16 +204,17 @@ def eval_val_zero_shot(encoder, dna_field, nca, val_targets: torch.Tensor, steps
     """
     encoder.eval(); dna_field.eval(); nca.eval()
     tgt = val_targets
-    torch.manual_seed(0)
-    if point_field:
-        dna, fld = encoder(tgt), PointCloudField(tgt)
-    else:
-        dna = torch.cat([es_refine_dna_3d(dna_field, encoder(tgt[i : i + 1]), tgt[i : i + 1], pop=64, gens=60)[0]
-                         for i in range(tgt.shape[0])])
-        fld = dna_field
-    pos, h, alive, mass = nca.init_embryo(tgt.shape[0], tgt.shape[1], tgt.device)
-    pos, h, alive, mass, _ = nca.rollout(pos, h, alive, mass, dna, fld, steps=steps, max_births=12, fire_rate=1.0)
-    ch, _ = weighted_chamfer_loss(pos, alive, mass, tgt)
+    with bench.preserve_rng():  # fixed val randomness must not reset the training RNG stream
+        torch.manual_seed(0)
+        if point_field:
+            dna, fld = encoder(tgt), PointCloudField(tgt)
+        else:
+            dna = torch.cat([es_refine_dna_3d(dna_field, encoder(tgt[i : i + 1]), tgt[i : i + 1], pop=64, gens=60)[0]
+                             for i in range(tgt.shape[0])])
+            fld = dna_field
+        pos, h, alive, mass = nca.init_embryo(tgt.shape[0], tgt.shape[1], tgt.device)
+        pos, h, alive, mass, _ = nca.rollout(pos, h, alive, mass, dna, fld, steps=steps, max_births=12, fire_rate=1.0)
+        ch, _ = weighted_chamfer_loss(pos, alive, mass, tgt)
     encoder.train(); dna_field.train(); nca.train()
     return float(ch.item())
 
@@ -365,6 +228,7 @@ def main() -> None:
         if torch.backends.mps.is_available()
         else "cpu"
     )
+    assert cfg.seed != VAL_SEED and cfg.seed not in bench.TEST_SEED_RANGE, "seed collides with val/test"
     rng = np.random.default_rng(cfg.seed)
     torch.manual_seed(cfg.seed)
     if device.type == "cuda":
@@ -415,14 +279,12 @@ def main() -> None:
     print(f"Generating {cfg.pool_size} procedural 3D shapes...", flush=True)
     pool = build_pool_3d(cfg.pool_size, cfg.max_cells, rng, cfg.surface_frac).to(device)
 
-    # Fixed validation set: 8 fresh procedural shapes (seed 999, never trained on)
-    # + the 4 held-out shapes. Best checkpoint is selected on this, not on a train batch.
-    val_rng = np.random.default_rng(999)
-    val_np = [sample_procedural_3d_shape(cfg.max_cells, val_rng) for _ in range(8)]
-    for i, hn in enumerate(["starfish3d", "torus", "bunny", "teapot"]):
-        val_np.append(sample_heldout_3d_shape(hn, n=cfg.max_cells, shapes_dir=cfg.shapes_dir, seed=i))
+    # Fixed validation set: fresh procedural shapes only (VAL_SEED stream, disjoint from the train
+    # pool seed and from the bench test set). Held-out / test shapes are never used for selection.
+    val_rng = np.random.default_rng(VAL_SEED)
+    val_np = [sample_procedural_3d_shape(cfg.max_cells, val_rng) for _ in range(cfg.n_val)]
     val_targets = torch.from_numpy(np.stack(val_np).astype(np.float32)).to(device)
-    print(f"Validation set: {val_targets.shape[0]} shapes (8 procedural + 4 held-out)", flush=True)
+    print(f"Validation set: {val_targets.shape[0]} procedural shapes (seed {VAL_SEED})", flush=True)
 
     # Stage A: Fast pre-training of (ShapeEncoder + DNAField) with hard negatives
     pre_steps = 0 if cfg.init_from is not None else 3000
@@ -586,12 +448,19 @@ def main() -> None:
         ckpt_path,
     )
 
-    out_png = run_dir / "eval_3d.png"
-    report = eval_unseen_3d(encoder, dna_field, nca, cfg, device, out_png)
-    summary = {"train_seconds": round(train_s, 1), "device": dev_label, "val_init": round(init_val, 4), "val_best": round(best_val, 4), "unseen_3d": report}
+    report = None
+    if cfg.bench_seeds > 0:  # shipped-pipeline bench (fit 600 -> 90 steps, dense reference + noise floor)
+        for m in (encoder, dna_field, nca):
+            m.eval()
+        mods = bench.Models(encoder, dna_field, nca, {})
+        opts = bench.RunOpts(field_mode="points" if cfg.point_field else "fit")
+        report = bench.run_bench(mods, cfg.bench_seeds, opts)
+        (run_dir / "bench.json").write_text(json.dumps(report, indent=1) + "\n")
+        print(bench.format_table(report), flush=True)
+    summary = {"train_seconds": round(train_s, 1), "device": dev_label, "val_init": round(init_val, 4),
+               "val_best": round(best_val, 4), "bench_summary": report["summary"] if report else None}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"\n=== 3D DONE in {train_s:.1f}s | {ckpt_path} ===", flush=True)
-    print(json.dumps(report, indent=2), flush=True)
 
 
 if __name__ == "__main__":

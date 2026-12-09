@@ -1,0 +1,583 @@
+"""Frozen benchmark ("the ruler") for 3D mitosis-NCA checkpoints.
+
+Reproduces the SHIPPED browser pipeline: encoder z -> per-mesh genome fine-tune (Adam on the
+DNAField weights + z, 600 steps, on the 256 input points) -> grow from 1 seed cell for 90 steps
+with the
+checkpoint's physics constants (sigma, repel_r, chemotaxis), max_births=12, every cell updates
+each tick.
+
+Scoring is against a DENSE reference (>= 4096 points) of each test shape, not against the 256 input
+points. A noise floor (256 points drawn from the dense reference) gives a perfect model's score.
+
+Usage: .venv/bin/python scripts/bench.py --ckpt runs/v4_ptsG/model.pt --out runs/bench/v4_ptsG.json
+
+Reusable API (see run_shape): grow with a custom field / z override for ablations.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import json
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+import tyro
+
+from mitosis_nca.model import (
+    DNAField,
+    MitosisNCA,
+    PointCloudField,
+    ShapeEncoder,
+    dna_field_loss,
+    weighted_chamfer_loss,
+)
+from mitosis_nca.shapes3d import _fps_3d, starfish3d_inside, torus_inside
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+BENCH_VERSION = "v1"
+DENSE_N = 8192
+"""Dense reference size per test shape (>= 4096 required)."""
+TEST_SEED_BASE = 777_000
+"""Test shapes use seeds TEST_SEED_BASE + i; train_3d asserts its seeds avoid TEST_SEED_RANGE."""
+TEST_SEED_RANGE = range(TEST_SEED_BASE, TEST_SEED_BASE + 1000)
+SHAPE_NAMES = [
+    "bunny",
+    "teapot",
+    "starfish3d",
+    "torus",  # held-out in the README
+    "helix",
+    "trefoil",
+    "mug",
+    "letterE",
+    "twoblobs",
+    "plate_hole",  # out-of-family
+]
+OUT_OF_FAMILY = SHAPE_NAMES[4:]
+N_INPUT = 256
+AMPUTATE_KEEP_Q = 0.65
+"""README amputation: remove living cells whose x is above this quantile of x (35% of cells)."""
+REGROW_STEPS = 36
+
+
+# ---------------------------------------------------------------------------------------------
+# Test set (frozen, deterministic)
+# ---------------------------------------------------------------------------------------------
+def _curve_tube(curve: np.ndarray, radius: float):
+    cv = torch.from_numpy(curve.astype(np.float32))
+
+    def inside(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        q = torch.from_numpy(np.stack([x, y, z], axis=-1).astype(np.float32))
+        out = [torch.cdist(c, cv).min(dim=1).values < radius for c in q.split(16384)]
+        return torch.cat(out).numpy()
+
+    return inside
+
+
+def _helix_inside():
+    t = np.linspace(
+        0, 2.5 * 2 * np.pi, 1500
+    )  # same coil as web makeHelix3D (r .5, 2.5 turns, tube .12)
+    curve = np.stack([0.5 * np.cos(t), -0.7 + 1.4 * t / t.max(), 0.5 * np.sin(t)], axis=1)
+    return _curve_tube(curve, 0.12)
+
+
+def _trefoil_inside():
+    t = np.linspace(0, 2 * np.pi, 1500)
+    s = 0.27
+    curve = s * np.stack(
+        [np.sin(t) + 2 * np.sin(2 * t), np.cos(t) - 2 * np.cos(2 * t), -np.sin(3 * t)], 1
+    )
+    return _curve_tube(curve, 0.10)
+
+
+def _mug_inside(x, y, z):
+    r = np.hypot(x, y)
+    body = (
+        (r < 0.45) & (np.abs(z) < 0.45) & ~((r < 0.33) & (z > -0.33))
+    )  # cup with 0.12 wall + floor
+    ring = np.hypot(np.hypot(x - 0.45, z) - 0.22, y) < 0.07
+    return body | (ring & (x > 0.40))  # handle (half torus) outside the wall
+
+
+def _letter_e_inside(x, y, z):
+    plate = np.abs(z) < 0.08
+    spine = (x > -0.5) & (x < -0.3) & (np.abs(y) < 0.8)
+    top = (x > -0.5) & (x < 0.45) & (y > 0.62) & (y < 0.8)
+    bot = (x > -0.5) & (x < 0.45) & (y < -0.62) & (y > -0.8)
+    mid = (x > -0.5) & (x < 0.3) & (np.abs(y) < 0.09)
+    return plate & (spine | top | bot | mid)
+
+
+def _twoblobs_inside(x, y, z):
+    return ((x + 0.5) ** 2 + (y - 0.1) ** 2 + z**2 < 0.32**2) | (
+        (x - 0.55) ** 2 + (y + 0.1) ** 2 + (z - 0.1) ** 2 < 0.26**2
+    )
+
+
+def _plate_hole_inside(x, y, z):
+    return (
+        (np.abs(x) < 0.75) & (np.abs(y) < 0.6) & (np.abs(z) < 0.06) & ~(np.hypot(x - 0.1, y) < 0.25)
+    )
+
+
+_SDF_SHAPES = {
+    "starfish3d": lambda: starfish3d_inside,
+    "torus": lambda: torus_inside,
+    "helix": _helix_inside,
+    "trefoil": _trefoil_inside,
+    "mug": lambda: _mug_inside,
+    "letterE": lambda: _letter_e_inside,
+    "twoblobs": lambda: _twoblobs_inside,
+    "plate_hole": lambda: _plate_hole_inside,
+}
+
+
+def _uniform_inside(inside, n: int, rng: np.random.Generator, bound: float = 0.95) -> np.ndarray:
+    out: list[np.ndarray] = []
+    got = 0
+    for _ in range(400):
+        c = rng.uniform(-bound, bound, size=(65536, 3)).astype(np.float32)
+        hit = c[inside(c[:, 0], c[:, 1], c[:, 2])]
+        out.append(hit)
+        got += len(hit)
+        if got >= n:
+            return np.concatenate(out)[:n]
+    raise RuntimeError("shape too thin for rejection sampling")
+
+
+def _densify_surface(raw: np.ndarray, n: int, rng: np.random.Generator, k: int = 5) -> np.ndarray:
+    """.bin meshes only hold 640 surface points: fill local triangles (point + 2 of its 5 NNs)."""
+    pts = torch.from_numpy(raw)
+    d = torch.cdist(pts, pts)
+    d.fill_diagonal_(float("inf"))
+    nn = d.topk(k, largest=False).indices.numpy()
+    base = rng.integers(0, len(raw), size=n)
+    a = nn[base, rng.integers(0, k, size=n)]
+    b = nn[base, rng.integers(0, k, size=n)]
+    w = rng.dirichlet(np.ones(3), size=n).astype(np.float32)
+    dense = w[:, :1] * raw[base] + w[:, 1:2] * raw[a] + w[:, 2:] * raw[b]
+    return np.concatenate([raw, dense])[:n].astype(np.float32)
+
+
+def _normalise(inp: np.ndarray, ref: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Browser normalizePoints: centre on the mean of the 256 input points, max radius 0.85."""
+    c = inp.mean(axis=0, keepdims=True)
+    s = 0.85 / (np.linalg.norm(inp - c, axis=1).max() + 1e-6)
+    return ((inp - c) * s).astype(np.float32), ((ref - c) * s).astype(np.float32)
+
+
+@dataclass
+class TestShape:
+    name: str
+    inp: np.ndarray
+    """(256, 3) encoder / fit input, exactly what the browser builds."""
+    ref: np.ndarray
+    """(DENSE_N, 3) dense reference in the same frame."""
+    spacing: float
+    """Mean nearest-neighbour distance inside ref."""
+
+    @property
+    def thr(self) -> float:
+        """Outside threshold: 2x the mean reference spacing."""
+        return 2.0 * self.spacing
+
+
+def mean_nn_spacing(ref: np.ndarray) -> float:
+    t = torch.from_numpy(ref)
+    res = []
+    for c in t.split(1024):
+        d = torch.cdist(c, t)
+        d[torch.arange(len(c)), torch.arange(len(c)) + (len(res) * 1024)] = float("inf")
+        res.append(d.min(dim=1).values)
+    return float(torch.cat(res).mean())
+
+
+def build_test_shape(name: str, shapes_dir: Path = ROOT_DIR / "assets/shapes") -> TestShape:
+    """Frozen test shape. SDF shapes: input = 256 iid uniform points inside the volume (browser
+    sampleProcedural, whose FPS is the identity at exactly 256 points); reference =
+    8192 independent volume samples. bunny/teapot: input = browser FPS-256 of the 640 stored surface
+    points; reference = those 640 points densified to 8192 by local-triangle interpolation (surface
+    only; the .bin files contain nothing denser)."""
+    seed = TEST_SEED_BASE + SHAPE_NAMES.index(name)
+    rng = np.random.default_rng(seed)
+    if name in ("bunny", "teapot"):
+        raw = np.fromfile(shapes_dir / f"{name}.bin", dtype="<f4").reshape(-1, 3)
+        inp = _fps_3d(raw, N_INPUT).astype(np.float32)
+        ref = _densify_surface(raw, DENSE_N, rng)
+    else:
+        inside = _SDF_SHAPES[name]()
+        inp = _uniform_inside(inside, N_INPUT, rng)
+        ref = _uniform_inside(inside, DENSE_N, rng)
+    inp, ref = _normalise(inp, ref)
+    return TestShape(name, inp, ref, mean_nn_spacing(ref))
+
+
+def build_test_set(names: list[str] | None = None) -> dict[str, TestShape]:
+    return {n: build_test_shape(n) for n in (names or SHAPE_NAMES)}
+
+
+# ---------------------------------------------------------------------------------------------
+# Checkpoint loading, genome fit, RNG hygiene
+# ---------------------------------------------------------------------------------------------
+@dataclass
+class Models:
+    enc: ShapeEncoder
+    dfd: DNAField
+    nca: MitosisNCA
+    meta: dict
+
+
+def load_models(ckpt: Path, device: torch.device) -> Models:
+    """Load a checkpoint with ALL its physics constants (sigma_near/far, repel_r, chemotaxis)."""
+    raw = torch.load(ckpt, map_location="cpu", weights_only=False)
+    m = raw.get("config", {})
+
+    def g(k, d):
+        return type(d)(m[k]) if m.get(k) is not None else d
+
+    dd = g("dna_dim", 48)
+    enc = ShapeEncoder(3, dd)
+    dfd = DNAField(3, dd, hidden=g("dna_hidden", 64))
+    nca = MitosisNCA(
+        3,
+        g("channels", 16),
+        dd,
+        g("hidden", 128),
+        sigma_near=g("sigma_near", 0.22),
+        sigma_far=g("sigma_far", 0.52),
+        repel_r=g("repel_r", 0.14),
+        chemotaxis=g("chemotaxis", 0.0),
+    )
+    enc.load_state_dict(raw["encoder"])
+    dfd.load_state_dict(raw["dna_field"])
+    nca.load_state_dict(raw["nca"])
+    for x in (enc, dfd, nca):
+        x.to(device).eval()
+    meta = {k: m.get(k) for k in ("sigma_near", "sigma_far", "repel_r", "chemotaxis")}
+    return Models(enc, dfd, nca, meta)
+
+
+def fit_genome(dfd: DNAField, z0: torch.Tensor, tgt: torch.Tensor, steps: int):
+    """Browser genome fine-tune: Adam on DNAField (lr 3e-3) + z (lr 0.02), 768 negatives/step."""
+    f = copy.deepcopy(dfd)
+    z = z0.detach().clone().requires_grad_(True)
+    opt = torch.optim.Adam([{"params": f.parameters(), "lr": 3e-3}, {"params": [z], "lr": 0.02}])
+    with torch.enable_grad():
+        for _ in range(steps):
+            loss = dna_field_loss(f, z, tgt, n_neg=768)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            with torch.no_grad():
+                z.clamp_(-1, 1)  # browser clamps every step
+    return f.eval(), z.detach()
+
+
+@contextlib.contextmanager
+def preserve_rng():
+    """Restore torch (cpu/mps/cuda) and numpy global RNG state on exit."""
+    cpu = torch.get_rng_state()
+    cuda = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    mps = torch.mps.get_rng_state() if torch.backends.mps.is_available() else None
+    try:
+        yield
+    finally:
+        torch.set_rng_state(cpu)
+        if cuda is not None:
+            torch.cuda.set_rng_state_all(cuda)
+        if mps is not None:
+            torch.mps.set_rng_state(mps)
+
+
+# ---------------------------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------------------------
+def cloud_metrics(cells: torch.Tensor, ref: torch.Tensor, thr: float) -> dict[str, float]:
+    """cells (n,3), ref (M,3). chamfer = mean of the two directional mean-NN distances."""
+    d = torch.cdist(cells, ref)
+    c2r = d.min(dim=1).values  # accuracy: every cell should sit on the shape
+    r2c = d.min(dim=0).values  # coverage: every part of the shape should have a cell
+    return {
+        "chamfer": float(0.5 * (c2r.mean() + r2c.mean())),
+        "c2r": float(c2r.mean()),
+        "r2c": float(r2c.mean()),
+        "outside": float((c2r > thr).float().mean()),
+    }
+
+
+def _legacy(pos, alive, mass, inp) -> float:
+    return float(weighted_chamfer_loss(pos, alive, mass, inp)[0])
+
+
+@torch.no_grad()
+def grow(
+    nca: MitosisNCA,
+    field,
+    z: torch.Tensor,
+    steps: int,
+    state=None,
+    max_births: int = 12,
+    fire_rate: float = 1.0,
+):
+    """Roll the NCA. state=None starts from the single seed cell. Returns (pos, h, alive, mass)."""
+    if state is None:
+        state = nca.init_embryo(1, N_INPUT, z.device)
+    pos, h, alive, mass, _ = nca.rollout(
+        *state, z, field, steps=steps, max_births=max_births, fire_rate=fire_rate
+    )
+    return pos, h, alive, mass
+
+
+def amputate_x(state, q: float = AMPUTATE_KEEP_Q):
+    """README amputation: kill living cells whose x exceeds the q-quantile of live x."""
+    pos, h, alive, mass = (t.clone() for t in state)
+    live = torch.nonzero(alive[0] > 0.5).squeeze(-1)
+    cut = live[pos[0, live, 0] > torch.quantile(pos[0, live, 0], q)]
+    alive[0, cut] = 0.0
+    mass[0, cut] = 0.0
+    h[0, cut] = 0.0
+    pos[0, cut] = 0.0
+    return pos, h, alive, mass
+
+
+@dataclass
+class RunOpts:
+    steps: int = 90
+    fit_steps: int = 600
+    regrow_steps: int = REGROW_STEPS
+    max_births: int = 12
+    fire_rate: float = 1.0
+    z_noise: float = 0.0
+    """Std of noise added to the encoder z before the fit (browser: 0)."""
+    field_mode: str = "fit"
+    """'fit' = browser pipeline; 'frozen' = un-fitted DNAField; 'points' = PointCloudField."""
+
+
+def run_shape(
+    models: Models,
+    shape: TestShape,
+    seed: int,
+    opts: RunOpts,
+    *,
+    field=None,
+    z: torch.Tensor | None = None,
+    return_cells: bool = False,
+) -> dict:
+    """One shape, one seed: encode -> fit -> grow -> score -> amputate -> regrow -> score.
+
+    field: skip the fit and use this field (custom/ablated); z: override the DNA fed to the
+    NCA (and used as the fit's starting point). Everything else follows opts.
+    """
+    dev = next(models.nca.parameters()).device
+    torch.manual_seed(1000 + seed)
+    inp = torch.from_numpy(shape.inp).unsqueeze(0).to(dev)
+    ref = torch.from_numpy(shape.ref).to(dev)
+    with torch.no_grad():
+        z0 = models.enc(inp) if z is None else z.to(dev)
+        if opts.z_noise > 0:
+            z0 = (z0 + opts.z_noise * torch.randn_like(z0)).clamp(-1, 1)
+    if field is not None:
+        fld, zf = field, z0
+    elif opts.field_mode == "fit":
+        fld, zf = fit_genome(models.dfd, z0, inp, opts.fit_steps)
+    elif opts.field_mode == "points":
+        fld, zf = PointCloudField(inp), z0
+    else:
+        fld, zf = models.dfd, z0
+    state = grow(
+        models.nca, fld, zf, opts.steps, max_births=opts.max_births, fire_rate=opts.fire_rate
+    )
+    pos, _, alive, mass = state
+    live = alive[0] > 0.5
+    out = cloud_metrics(pos[0][live], ref, shape.thr)
+    out["legacy"] = _legacy(pos, alive, mass, inp)
+    out["n_cells"] = int(live.sum())
+    cut = amputate_x(state)
+    out["n_after_cut"] = int((cut[2][0] > 0.5).sum())
+    rg = grow(
+        models.nca,
+        fld,
+        zf,
+        opts.regrow_steps,
+        state=cut,
+        max_births=opts.max_births,
+        fire_rate=opts.fire_rate,
+    )
+    rlive = rg[2][0] > 0.5
+    out["regrow_chamfer"] = cloud_metrics(rg[0][0][rlive], ref, shape.thr)["chamfer"]
+    out["n_regrown"] = int(rlive.sum())
+    if return_cells:
+        out["cells"] = pos[0][live].cpu().numpy()
+        out["regrown_cells"] = rg[0][0][rlive].cpu().numpy()
+    return out
+
+
+def noise_floor(shape: TestShape, draws: int = 10) -> dict[str, float]:
+    """A perfect model's score: 256 points drawn from the dense reference, scored like model cells.
+
+    iid draw (the spec) and farthest-point draw (what a well-spread 256-cell model could reach).
+    The drawn points are removed from the reference first so they do not match themselves.
+    regrow_chamfer for a perfect model equals chamfer."""
+    rng = np.random.default_rng(TEST_SEED_BASE + 500)
+    ref = torch.from_numpy(shape.ref)
+    inp = torch.from_numpy(shape.inp).unsqueeze(0)
+    acc: dict[str, list[float]] = {}
+    for kind in ("iid", "fps"):
+        for _ in range(draws):
+            if kind == "iid":
+                idx = rng.choice(len(ref), N_INPUT, replace=False)
+            else:
+                sub = rng.choice(len(ref), 2048, replace=False)
+                first = _fps_3d(shape.ref[sub][rng.permutation(2048)], N_INPUT)
+                idx = sub[torch.cdist(torch.from_numpy(first), ref[sub]).argmin(dim=1).numpy()]
+            keep = np.ones(len(ref), bool)
+            keep[idx] = False
+            cells = ref[idx]
+            m = cloud_metrics(cells, ref[keep], shape.thr)
+            ones = torch.ones(1, N_INPUT)
+            m["legacy"] = _legacy(cells.unsqueeze(0), ones, ones, inp)
+            suffix = "" if kind == "iid" else "_fps"
+            for k, v in m.items():
+                acc.setdefault(k + suffix, []).append(v)
+    return {k: float(np.mean(v)) for k, v in acc.items()}
+
+
+# ---------------------------------------------------------------------------------------------
+# Full benchmark
+# ---------------------------------------------------------------------------------------------
+METRICS = ["chamfer", "c2r", "r2c", "legacy", "outside", "regrow_chamfer"]
+
+
+def run_bench(
+    models: Models,
+    seeds: int = 3,
+    opts: RunOpts | None = None,
+    names: list[str] | None = None,
+    verbose: bool = True,
+) -> dict:
+    """Run the whole test set. RNG state of the caller is preserved. Returns a JSON-able dict."""
+    opts = opts or RunOpts()
+    t0 = time.perf_counter()
+    res: dict = {"bench_version": BENCH_VERSION, "opts": asdict(opts), "seeds": seeds, "shapes": {}}
+    with preserve_rng():
+        for name, shape in build_test_set(names).items():
+            runs = [run_shape(models, shape, s, opts) for s in range(seeds)]
+            entry = {
+                "floor": noise_floor(shape),
+                "spacing": shape.spacing,
+                "thr": shape.thr,
+                "runs": runs,
+            }
+            for k in METRICS + ["n_cells", "n_regrown"]:
+                v = np.array([r[k] for r in runs], dtype=float)
+                entry[k] = {"mean": float(v.mean()), "std": float(v.std())}
+            entry["norm_chamfer"] = entry["chamfer"]["mean"] / entry["floor"]["chamfer"]
+            res["shapes"][name] = entry
+            if verbose:
+                print(
+                    f"  {name:11s} chamfer {entry['chamfer']['mean']:.4f}"
+                    f"+-{entry['chamfer']['std']:.4f}"
+                    f" floor {entry['floor']['chamfer']:.4f} x{entry['norm_chamfer']:.2f}"
+                    f" out {entry['outside']['mean']:.3f}",
+                    flush=True,
+                )
+    res["summary"] = summarise(res)
+    res["seconds"] = round(time.perf_counter() - t0, 1)
+    return res
+
+
+def summarise(res: dict) -> dict:
+    """Mean across shapes (all / README four / out-of-family) of mean-over-seeds metrics."""
+    groups = {
+        "all": list(res["shapes"]),
+        "readme4": [n for n in SHAPE_NAMES[:4] if n in res["shapes"]],
+        "ood": [n for n in OUT_OF_FAMILY if n in res["shapes"]],
+    }
+    out = {}
+    for g, ns in groups.items():
+        if not ns:
+            continue
+        s = res["shapes"]
+        row = {k: float(np.mean([s[n][k]["mean"] for n in ns])) for k in METRICS}
+        row["floor_chamfer"] = float(np.mean([s[n]["floor"]["chamfer"] for n in ns]))
+        row["floor_legacy"] = float(np.mean([s[n]["floor"]["legacy"] for n in ns]))
+        row["floor_outside"] = float(np.mean([s[n]["floor"]["outside"] for n in ns]))
+        row["norm_chamfer"] = float(np.mean([s[n]["norm_chamfer"] for n in ns]))
+        out[g] = row
+    return out
+
+
+def format_table(res: dict) -> str:
+    """Markdown table: per shape chamfer +- std, floor (iid / fps), normalised, other metrics."""
+    n = res["seeds"]
+    rows = [
+        f"| shape | chamfer (mean±std, {n} seeds) | floor iid | floor fps | chamfer/floor "
+        "| c2r | r2c "
+        "| legacy (floor) | outside (floor) | regrow chamfer |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for name, e in res["shapes"].items():
+        f = e["floor"]
+        rows.append(
+            f"| {name} | {e['chamfer']['mean']:.4f} ± {e['chamfer']['std']:.4f} "
+            f"| {f['chamfer']:.4f} "
+            f"| {f['chamfer_fps']:.4f} | {e['norm_chamfer']:.2f} | {e['c2r']['mean']:.4f} "
+            f"| {e['r2c']['mean']:.4f} | {e['legacy']['mean']:.4f} ({f['legacy']:.4f}) "
+            f"| {e['outside']['mean']:.3f} ({f['outside']:.3f}) "
+            f"| {e['regrow_chamfer']['mean']:.4f} ± {e['regrow_chamfer']['std']:.4f} |"
+        )
+    for g, s in res["summary"].items():
+        rows.append(
+            f"| **mean {g}** | {s['chamfer']:.4f} | {s['floor_chamfer']:.4f} | "
+            f"| {s['norm_chamfer']:.2f} "
+            f"| {s['c2r']:.4f} | {s['r2c']:.4f} | {s['legacy']:.4f} ({s['floor_legacy']:.4f}) "
+            f"| {s['outside']:.3f} ({s['floor_outside']:.3f}) | {s['regrow_chamfer']:.4f} |"
+        )
+    return "\n".join(rows)
+
+
+def pick_device() -> torch.device:
+    return torch.device(
+        "cuda"
+        if torch.cuda.is_available()
+        else "mps"
+        if torch.backends.mps.is_available()
+        else "cpu"
+    )
+
+
+@dataclass
+class BenchConfig:
+    ckpt: Path = ROOT_DIR / "runs/v4_ptsG/model.pt"
+    seeds: int = 3
+    """Seeds vary the fit (query sampling, optional z_noise); rollout is deterministic at fire 1."""
+    fit_steps: int = 600
+    steps: int = 90
+    z_noise: float = 0.0
+    out: Path | None = None
+    """JSON output path (default runs/bench/<ckpt dir name>.json)."""
+
+
+def main() -> None:
+    cfg = tyro.cli(BenchConfig)
+    dev = pick_device()
+    models = load_models(cfg.ckpt, dev)
+    opts = RunOpts(steps=cfg.steps, fit_steps=cfg.fit_steps, z_noise=cfg.z_noise)
+    print(f"bench {BENCH_VERSION} ckpt={cfg.ckpt} device={dev} physics={models.meta}", flush=True)
+    res = run_bench(models, cfg.seeds, opts)
+    res["ckpt"] = str(cfg.ckpt)
+    res["device"] = str(dev)
+    out = cfg.out or ROOT_DIR / "runs/bench" / f"{cfg.ckpt.parent.name}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(res, indent=1) + "\n")
+    print(format_table(res))
+    print(f"seconds={res['seconds']} saved {out}")
+
+
+if __name__ == "__main__":
+    main()

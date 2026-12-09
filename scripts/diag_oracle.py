@@ -6,6 +6,7 @@ gradient-oracle through the actual rollout Chamfer. Prints weighted Chamfer + DN
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,8 +14,11 @@ import numpy as np
 import torch
 import tyro
 
-from mitosis_nca.model import DNAField, MitosisNCA, ShapeEncoder, dna_field_loss, weighted_chamfer_loss
-from mitosis_nca.shapes3d import sample_heldout_3d_shape, sample_procedural_3d_shape
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench import load_models  # noqa: E402
+
+from mitosis_nca.model import dna_field_loss, weighted_chamfer_loss  # noqa: E402
+from mitosis_nca.shapes3d import sample_heldout_3d_shape, sample_procedural_3d_shape  # noqa: E402
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -30,25 +34,13 @@ class DiagConfig:
 def main() -> None:
     cfg = tyro.cli(DiagConfig)
     dev = torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
-    raw = torch.load(cfg.ckpt, map_location="cpu", weights_only=False)
-    meta = raw.get("config", {})
-    def mi(k, d):
-        v = meta.get(k, d)
-        return type(d)(v) if v is not None else d
-    dna_dim, hidden, dna_hidden = mi("dna_dim", 48), mi("hidden", 128), mi("dna_hidden", 64)
-    channels = mi("channels", 16)
-    enc = ShapeEncoder(3, dna_dim); dfd = DNAField(3, dna_dim, hidden=dna_hidden)
-    nca = MitosisNCA(3, channels, dna_dim, hidden,
-                     sigma_near=float(mi("sigma_near", 0.22)), sigma_far=float(mi("sigma_far", 0.52)),
-                     repel_r=float(mi("repel_r", 0.14)))
-    enc.load_state_dict(raw["encoder"]); dfd.load_state_dict(raw["dna_field"]); nca.load_state_dict(raw["nca"])
-    for m in (enc, dfd, nca):
-        m.to(dev).eval()
+    models = load_models(cfg.ckpt, dev)  # all physics constants (incl. chemotaxis) from the ckpt
+    enc, dfd, nca = models.enc, models.dfd, models.nca
 
     def grow(dna):
         p, h, a, m = nca.init_embryo(1, 256, dev)
         with torch.no_grad():
-            p, h, a, m, _ = nca.rollout(p, h, a, m, dna, dfd, steps=45, max_births=12, fire_rate=1.0)
+            p, h, a, m, _ = nca.rollout(p, h, a, m, dna, dfd, steps=90, max_births=12, fire_rate=1.0)
         return p, a, m
 
     def chamfer(dna, tgt):
@@ -91,7 +83,7 @@ def main() -> None:
         opt = torch.optim.Adam([dna], lr=0.03)
         for it in range(cfg.grad_chamfer_steps):
             p0, h0, a0, m0 = nca.init_embryo(1, 256, dev)
-            p1, h1, a1, m1, _ = nca.rollout(p0, h0, a0, m0, dna, dfd, steps=45, max_births=12, fire_rate=1.0)
+            p1, h1, a1, m1, _ = nca.rollout(p0, h0, a0, m0, dna, dfd, steps=90, max_births=12, fire_rate=1.0)
             loss_c, _ = weighted_chamfer_loss(p1, a1, m1, tgt)
             opt.zero_grad(); loss_c.backward(); opt.step()
             with torch.no_grad():
