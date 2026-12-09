@@ -13,35 +13,36 @@ None of these are in the training set (training uses procedural creatures only).
 Three small MLPs, 75,288 floats in total (`web/public/weights.bin`). One forward pass per cell per tick, all on the GPU.
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 400}}}%%
 flowchart TB
-  M["Dropped mesh"] -->|"vertices → 256 points (farthest-point sample)"| P["Target points"]
+  M["Dropped mesh"] -->|"farthest-point sample"| P["256 target points"]
 
-  subgraph enc["1 · ShapeEncoder (PointNet) · 19,952 params · runs once, CPU"]
-    E1["per point: 3 → 64 → 64 → 64"] --> E2["max ‖ mean pool → 128"] --> E3["128 → 64 → 48, tanh"]
+  subgraph enc["1 · ShapeEncoder · 20k params · once, CPU"]
+    E1["per point<br/>3 → 64 → 64 → 64"] --> E2["max ‖ mean pool<br/>→ 128"] --> E3["128 → 64 → 48<br/>tanh"]
   end
   P --> E1
-  E3 --> DNA["DNA · 48 floats"]
+  E3 --> DNA["DNA<br/>48 floats"]
 
-  subgraph field["2 · DNAField · 7,553 params"]
-    F["(xyz, DNA) 51 → 64 → 64 → 1<br/>'is there tissue here?' logit"]
+  subgraph field["2 · DNAField · 7.5k params"]
+    F["(xyz, DNA)<br/>51 → 64 → 64 → 1<br/>tissue here?"]
   end
   DNA --> F
 
-  subgraph tune["Genome fine-tune · GPU · 600 Adam steps, 20 per frame, while cells grow"]
-    Q["1,024 query points / step:<br/>on-mesh · chord midpoints · near-surface · uniform"] --> BCE["BCE vs. 'within 0.095 of a target point'"]
+  subgraph tune["Genome fine-tune · GPU"]
+    Q["1,024 query points per step<br/>on-mesh · chord midpoints<br/>near-surface · uniform"] --> BCE["BCE vs.<br/>within 0.095 of mesh"]
   end
   P --> Q
   F --> BCE
-  BCE -. "updates DNA + all DNAField weights" .-> F
+  BCE -. "600 Adam steps<br/>update DNA + DNAField" .-> F
 
-  subgraph cell["3 · Cell NCA · 47,783 params · every tick, every live cell (256 slots)"]
-    IN["204-float percept:<br/>own state h (16) · neighbour means near/far (32)<br/>directional gradients (96) · log density (2)<br/>Hox coord (3) · 7-point DNAField probe (7) · DNA (48)"]
-    IN --> MLP["204 → 128 → 128 → 39"]
-    MLP --> OUT["Δh (16) · move (3) · divide logit (1)<br/>bud direction (3) · daughter Δh (16)"]
-    OUT --> MOVE["position += move + repulsion<br/>+ chemotaxis up the probed field + soft wall"]
-    OUT --> DIV["mitosis: up to 12 cells with p > 0.5<br/>bud a daughter 0.095 away"]
+  subgraph cell["3 · Cell NCA · 48k params · every live cell, every tick"]
+    IN["<b>Percept · 204</b><br/>own state h · 16<br/>neighbour means · 32<br/>directional gradients · 96<br/>log density · 2<br/>Hox coord · 3<br/>DNAField probes · 7<br/>DNA · 48"]
+    IN --> MLP["<b>MLP</b><br/>204 → 128 → 128 → 39"]
+    MLP --> OUT["<b>Outputs · 39</b><br/>Δh · 16<br/>move · 3<br/>divide logit · 1<br/>bud direction · 3<br/>daughter Δh · 16"]
+    OUT --> MOVE["<b>Move</b><br/>own move<br/>+ repulsion<br/>+ chemotaxis up field<br/>+ soft wall"]
+    OUT --> DIV["<b>Divide</b><br/>up to 12 cells with p > 0.5<br/>bud a daughter 0.095 away"]
   end
-  F -->|"probed at own Hox coord ± 0.14 on each axis"| IN
+  F -->|"probed at Hox coord<br/>± 0.14 per axis"| IN
   DNA --> IN
 ```
 
