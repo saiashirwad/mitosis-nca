@@ -36,6 +36,10 @@ class Cfg:
     out_dir: Path = ROOT_DIR / "docs/media/v5"
     tag: str = ""
     """Optional label for the N-cell column title (e.g. 'fine-tuned')."""
+    seed_mode: str = "origin"
+    """Seed position of the N-cell column: 'origin' or 'centroid' (the 256 base stays at origin)."""
+    file_tag: str = ""
+    """Suffix for the output file name."""
 
 
 def panel(ax, pts: np.ndarray, axes: tuple[int, int], title: str, size: float) -> None:
@@ -60,7 +64,9 @@ def main() -> None:
         cols = [("reference (2000 of 8192)", ref, 3.0)]
         big_label = f"{cfg.tag or cfg.ckpt.parent.name} @{cfg.n}"
         for label, m, n in (("v4_ptsG @256", base, 256), (big_label, big, cfg.n)):
-            r = bench.run_shape(m, shape, 0, bench.RunOpts(max_cells=n), return_cells=True)
+            sm = cfg.seed_mode if m is big else "origin"
+            opts = bench.RunOpts(max_cells=n, seed_mode=sm)
+            r = bench.run_shape(m, shape, 0, opts, return_cells=True)
             size = 14.0 * 256 / n + 3 if n > 256 else 14.0
             cols.append((f"{label}  chamfer {r['chamfer']:.4f}", r["cells"], size))
         fig, axs = plt.subplots(2, 3, figsize=(7.5, 5.2), dpi=70)
@@ -69,9 +75,9 @@ def main() -> None:
             panel(axs[1, j], pts, (0, 2), "", size)
         fig.suptitle(name, fontsize=9)
         fig.tight_layout()
-        fig.savefig(cfg.out_dir / f"cells_{cfg.n}_{name}.png")
+        fig.savefig(cfg.out_dir / f"cells_{cfg.n}{cfg.file_tag}_{name}.png")
         plt.close(fig)
-        print("wrote", cfg.out_dir / f"cells_{cfg.n}_{name}.png", flush=True)
+        print("wrote", cfg.out_dir / f"cells_{cfg.n}{cfg.file_tag}_{name}.png", flush=True)
 
 
 if __name__ == "__main__":

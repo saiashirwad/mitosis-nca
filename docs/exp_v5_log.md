@@ -412,3 +412,69 @@ ft1024 0.0523, ctrl 0.0462.
 5. Genome fit / shapes.ts stay at 256 input points (TARGET_PTS, N_QUERY), `Cells ... /256` text in App.svelte
    (lines 226, 232) and the survivors/aliveCount loops use N_SLOTS. Step budget: 12 ticks/s * 90 ticks stays fine with
    scaled births; per tick GPU cost is ~(N/256)^2 (16x at 1024).
+
+
+## C5b. 1024 cells trained properly (v5_C5_1024long origin seed; v5_C5_1024seed / seed2 seed inside the shape)
+
+**What changed.** train_3d.py: `--lr-min` (cosine to an absolute floor, all param groups scaled together; the old
+scheduler had eta_min=1e-4, which made the C5 "lr 1e-4" a constant), `--no-select-best` (model.pt = last step;
+best-val state always saved as best.pt), `--save-every N` (ckpt_step<N>/model.pt), `--seed-inside` (embryo seeded at the
+input point nearest the centroid in train AND val; bench uses `--seed-mode centroid`). render_cells.py: `--seed-mode`,
+`--file-tag`. Defaults unchanged.
+
+**Runs** (all: ptsG flags, N=1024, batch 4, grad-checkpoint, lr 3e-4 -> 3e-5 cosine, val-every 100 on 8 shapes, seed 42):
+- v5_C5_1024long (local MPS, 5100 s, 8.5 s/step): init runs/v5_C5_1024/model.pt, 600 steps, origin seed.
+  `train_3d.py --run-name v5_C5_1024long --steps 600 --init-from runs/v5_C5_1024/model.pt --max-cells 1024 --batch-size 4 --grad-checkpoint --lr 3e-4 --lr-min 3e-5 --no-select-best --save-every 100 --val-every 100 --n-val 8 <ptsG flags as C5>`
+- v5_C5_1024seed (Colab L4, 2108 s, 3.4 s/step): same + `--seed-inside`, 600 steps, same init.
+- v5_C5_1024seed2 (Colab L4, ~2800 s): continue from v5_C5_1024seed/model.pt, 800 steps, same flags (lr restarts at 3e-4).
+Bench: `bench.py --ckpt <ckpt> --max-cells 1024 [--seed-mode centroid]` (3 seeds, MPS). Val (legacy chamfer, noisy, 8 shapes) for
+long: init .0504, 100 **.0376**, 200 .0391, 300 .0454, 400 .0461, 500 .0513, 600 .0499 (got worse); seed: init .0522, 100 .0628,
+200 .0448, 300 .0455, 400 .0402, 500 .0375, 600 .0369; seed2: .0525 .. .0476 (never below its init .0369).
+
+**Mean abs chamfer (10 shapes) per saved checkpoint** (ptsG@256 0.0544, ctrl@256 0.0550, C5 ft@1024 0.0574):
+| ckpt | step100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| long (origin) | 0.0534 | 0.0519 | 0.0529 | 0.0541 | 0.0556 | 0.0532 | | |
+| seed (centroid) | 0.0611 | 0.0549 | 0.0557 | 0.0524 | 0.0491 | 0.0487 | | |
+| seed2 (centroid) | 0.0489 | 0.0470 | 0.0470 | **0.0462** | 0.0491 | 0.0490 | 0.0501 | 0.0497 |
+(run-to-run / checkpoint-to-checkpoint jitter is ~0.002-0.003; picking seed2 step400 is picking the best of 8 on the
+test bench, so treat 0.0462 as optimistic; seed2 final 0.0497 is the unselected number.)
+
+### Per-shape (abs chamfer, mean ± fit-noise std, 3 seeds)
+| shape | ptsG | ctrl | ft1024 | longF | s2_400 | s2F |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|
+| bunny | 0.0464±0.0007 | 0.0469±0.0007 | 0.0463±0.0019 | 0.0455±0.0016 | 0.0420±0.0009 | 0.0439±0.0007 |
+| teapot | 0.0435±0.0003 | 0.0437±0.0012 | 0.0478±0.0012 | 0.0488±0.0005 | 0.0431±0.0018 | 0.0444±0.0014 |
+| starfish3d | 0.0438±0.0004 | 0.0449±0.0002 | 0.0409±0.0007 | 0.0413±0.0007 | 0.0381±0.0002 | 0.0408±0.0006 |
+| torus | 0.0612±0.0004 | 0.0611±0.0009 | 0.0784±0.0025 | 0.0827±0.0021 | 0.0685±0.0008 | 0.0738±0.0007 |
+| helix | 0.0455±0.0003 | 0.0476±0.0011 | 0.0668±0.0008 | 0.0640±0.0010 | 0.0522±0.0025 | 0.0562±0.0016 |
+| trefoil | 0.0422±0.0004 | 0.0442±0.0010 | 0.0469±0.0006 | 0.0478±0.0005 | 0.0473±0.0005 | 0.0498±0.0006 |
+| mug | 0.0547±0.0008 | 0.0547±0.0002 | 0.0620±0.0016 | 0.0605±0.0019 | 0.0498±0.0019 | 0.0509±0.0017 |
+| letterE | 0.0374±0.0005 | 0.0367±0.0012 | 0.0436±0.0006 | 0.0425±0.0006 | 0.0444±0.0011 | 0.0475±0.0014 |
+| twoblobs | 0.1327±0.0040 | 0.1336±0.0013 | 0.1029±0.0279 | 0.0580±0.0120 | 0.0435±0.0019 | 0.0525±0.0022 |
+| plate_hole | 0.0362±0.0006 | 0.0363±0.0006 | 0.0380±0.0003 | 0.0412±0.0004 | 0.0326±0.0004 | 0.0368±0.0004 |
+| **mean abs** | 0.0544 | 0.0550 | 0.0574 | 0.0532 | 0.0462 | 0.0497 |
+| chamfer/floor_N | 1.53 | 1.54 | 2.35 | 2.16 | 1.89 | 2.04 |
+| outside | 0.276 | 0.284 | 0.402 | 0.406 | 0.430 | 0.417 |
+| regrow | 0.0546 | 0.0499 | 0.0575 | 0.0563 | 0.0466 | 0.0495 |
+| mean excl twoblobs | 0.0456 | 0.0462 | 0.0523 | 0.0527 | 0.0464 | 0.0493 |
+
+Other headlines: long@600 c2r 0.0408 r2c 0.0657; seed2@400 c2r 0.0392 r2c 0.0531 (cells off-shape still high, coverage better).
+Controls: v5_C1ctrl (256, plain fine-tune) is 0.0550, i.e. the same as ptsG.
+
+**Verdict.** 1024 cells are measurably better than 256 in mean absolute chamfer only when seeded inside the shape
+(0.0462-0.0497 vs 0.0544, ctrl 0.0550), and that gain is almost all twoblobs (0.133 -> 0.044-0.053, the seed sits in one
+blob and the other is reached: a real fix, visible in the render). Excluding twoblobs the 9-shape mean is 0.0464 (seed2@400) /
+0.0493 (seed2 final) vs 0.0456 (ptsG@256): NOT better, within a few noise units, and worse on torus (0.061 -> 0.069-0.074),
+helix (0.0455 -> 0.052-0.056), letterE, trefoil; better on bunny/mug/plate_hole/starfish (0.004-0.005, ~5-10 fit-sigma, but a
+single training run each). Origin-seed 1024 long training does not beat 256 (0.0532 final, 0.0519 best; noise-level
+vs 0.0544; better twoblobs 0.058 +- 0.012 is unstable: 0.103 +- 0.028 earlier). Longer / higher-lr training does not
+converge: the origin run's val got worse after step 100 and every run bounces by +-0.003. Outside fraction is 0.40-0.43 vs
+0.28 at 256 and chamfer/floor_1024 is 1.9-2.2 vs 1.53: the model is not close to the 1024-point floor (0.0257).
+Renders (docs/media/v5/cells_1024_seed2_{bunny,torus,helix,letterE,twoblobs}.png, seed2 step400, LOOKED AT): twoblobs is clearly
+better than 256 (two separate blobs); bunny is denser but still an ellipsoid blob (no ears); the stranded cluster is NOT
+fixed by seeding at the centroid: a clump remains in the torus hole and helix axis and a detached cluster sits in the E's
+gap, so it is not a seed-position artefact; the E and helix are lumpier/ragged versus the cleaner 256 render. So: visually
+not better than 256 apart from twoblobs. Seeding inside the shape (+ train on it) is the one thing that helped; the
+cell count itself still isn't buying quality (the field radius / 256-point input is the likelier limit, as noted in C5).
+Caveats: single training run each, test-bench checkpoint picking noted above, lr schedule restarts in seed2.

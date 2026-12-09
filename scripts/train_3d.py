@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -126,6 +127,16 @@ class Train3DConfig:
     """Cache name -> runs/cache/<name>.pt (default: derived from init_from, fit_pool, seed)."""
     fit_val: bool = False
     """Validate with the fitted-field pipeline (fit_steps fit per val shape) instead of ES/points."""
+    lr_min: float | None = None
+    """Cosine floor as a fraction-preserving absolute lr for the NCA group (all groups scale by
+    lr_min/lr). None = legacy CosineAnnealingLR with eta_min=1e-4 on every group."""
+    select_best: bool = True
+    """Save the best-val state as model.pt (legacy). False: model.pt is the last step; the best-val
+    state is always also saved as best.pt."""
+    save_every: int = 0
+    """Also save ckpt_step<N>/model.pt every N steps (0 = off)."""
+    seed_inside: bool = False
+    """Seed the embryo at the input point nearest the input centroid (train and val)."""
 
 
 def _shellify(pts1024: np.ndarray, n: int) -> np.ndarray:
@@ -213,8 +224,16 @@ def random_rotations(bsz: int, device) -> torch.Tensor:
 
 
 @torch.no_grad()
+def centroid_seed(inp: torch.Tensor) -> torch.Tensor:
+    """(B, D) seed positions: the input point nearest each shape's centroid (bench 'centroid')."""
+    c = inp.mean(dim=1, keepdim=True)
+    return inp[torch.arange(inp.shape[0]), torch.cdist(c, inp).squeeze(1).argmin(dim=1)]
+
+
+@torch.no_grad()
 def eval_val_zero_shot(encoder, dna_field, nca, val_targets: torch.Tensor, steps: int = 90,
-                       point_field: bool = False, n_input: int = 256, births: int = 12) -> float:
+                       point_field: bool = False, n_input: int = 256, births: int = 12,
+                       seed_inside: bool = False) -> float:
     """Mean weighted Chamfer of the browser pipeline.
 
     point_field: encoder DNA + PointCloudField. Otherwise: encoder DNA -> 60-gen ES on DNAField.
@@ -230,7 +249,8 @@ def eval_val_zero_shot(encoder, dna_field, nca, val_targets: torch.Tensor, steps
             dna = torch.cat([es_refine_dna_3d(dna_field, encoder(inp[i : i + 1]), inp[i : i + 1], pop=64, gens=60)[0]
                              for i in range(tgt.shape[0])])
             fld = dna_field
-        pos, h, alive, mass = nca.init_embryo(tgt.shape[0], tgt.shape[1], tgt.device)
+        sp = centroid_seed(inp) if seed_inside else None
+        pos, h, alive, mass = nca.init_embryo(tgt.shape[0], tgt.shape[1], tgt.device, seed_pos=sp)
         pos, h, alive, mass, _ = nca.rollout(pos, h, alive, mass, dna, fld, steps=steps, max_births=births, fire_rate=1.0)
         ch, _ = weighted_chamfer_loss(pos, alive, mass, tgt)
     encoder.train(); dna_field.train(); nca.train()
@@ -373,7 +393,7 @@ def main() -> None:
             return eval_val_fitted(encoder, nca, val_fit, val_targets, cfg.val_steps)
         return eval_val_zero_shot(
             encoder, dna_field, nca, val_targets, cfg.val_steps, cfg.point_field,
-            cfg.n_input, births_eval,
+            cfg.n_input, births_eval, cfg.seed_inside,
         )
 
     # Stage A: Fast pre-training of (ShapeEncoder + DNAField) with hard negatives
@@ -411,7 +431,28 @@ def main() -> None:
         weight_decay=1e-4,
     )
     params = list(encoder.parameters()) + list(dna_field.parameters()) + list(nca.parameters())
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.steps, eta_min=1e-4)
+    if cfg.lr_min is None:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.steps, eta_min=1e-4)
+    else:  # all groups scale by the same cosine factor from 1 to lr_min/lr
+        floor = cfg.lr_min / cfg.lr
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lambda s: floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(s, cfg.steps) / cfg.steps)),  # noqa: E501
+        )
+
+    def snapshot() -> dict[str, dict]:
+        return {
+            "encoder": {k: v.detach().cpu().clone() for k, v in encoder.state_dict().items()},
+            "dna_field": {k: v.detach().cpu().clone() for k, v in dna_field.state_dict().items()},
+            "nca": {k: v.detach().cpu().clone() for k, v in nca.state_dict().items()},
+        }
+
+    def save_ckpt(path: Path, state: dict[str, dict]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {"config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()}, **state},  # noqa: E501
+            path,
+        )
 
     t0 = time.perf_counter()
     best_val = float("inf")
@@ -420,11 +461,7 @@ def main() -> None:
     init_val = run_val()
     best_val = init_val
     print(f"  [val] initial zero-shot weighted Chamfer = {init_val:.4f}", flush=True)
-    best_state = {
-        "encoder": {k: v.detach().cpu().clone() for k, v in encoder.state_dict().items()},
-        "dna_field": {k: v.detach().cpu().clone() for k, v in dna_field.state_dict().items()},
-        "nca": {k: v.detach().cpu().clone() for k, v in nca.state_dict().items()},
-    }
+    best_state = snapshot()
 
     for step in range(1, cfg.steps + 1):
         if step % 250 == 0:
@@ -458,7 +495,8 @@ def main() -> None:
             fld = fit_cache.MixedField(fitted, fld, n_fit)
             target = torch.cat([fit_data["targets"][ci], target], dim=0)
             dna = torch.cat([fit_data["z"][ci], dna], dim=0)
-        pos, h, alive, mass = nca.init_embryo(cfg.batch_size, cfg.max_cells, device)
+        sp = centroid_seed(inp_in) if cfg.seed_inside else None
+        pos, h, alive, mass = nca.init_embryo(cfg.batch_size, cfg.max_cells, device, seed_pos=sp)
         if cfg.deep_supervision:
             # Supervise intermediate growth states too, backprop through the whole rollout.
             # Late checkpoints only: at 1/3 growth the embryo physically cannot cover the
@@ -513,11 +551,10 @@ def main() -> None:
             print(f"  [val] step {step} zero-shot = {val_ch:.4f} (best {best_val:.4f})", flush=True)
             if val_ch < best_val:
                 best_val = val_ch
-                best_state = {
-                    "encoder": {k: v.detach().cpu().clone() for k, v in encoder.state_dict().items()},
-                    "dna_field": {k: v.detach().cpu().clone() for k, v in dna_field.state_dict().items()},
-                    "nca": {k: v.detach().cpu().clone() for k, v in nca.state_dict().items()},
-                }
+                best_state = snapshot()
+                save_ckpt(run_dir / "best.pt", best_state)
+        if cfg.save_every and step % cfg.save_every == 0:
+            save_ckpt(run_dir / f"ckpt_step{step}" / "model.pt", snapshot())
 
         if step == 1 or step % 50 == 0 or step == cfg.steps:
             elapsed = time.perf_counter() - t0
@@ -534,7 +571,7 @@ def main() -> None:
         torch.mps.synchronize()
     train_s = time.perf_counter() - t0
 
-    if best_state is not None:
+    if cfg.select_best and best_state is not None:
         encoder.load_state_dict(best_state["encoder"])
         dna_field.load_state_dict(best_state["dna_field"])
         nca.load_state_dict(best_state["nca"])
@@ -557,7 +594,10 @@ def main() -> None:
         mods = bench.Models(
             encoder, dna_field, nca, {"max_cells": cfg.max_cells, "length_scale": cfg.length_scale}
         )
-        opts = bench.RunOpts(field_mode="points" if cfg.point_field else "fit")
+        opts = bench.RunOpts(
+            field_mode="points" if cfg.point_field else "fit",
+            seed_mode="centroid" if cfg.seed_inside else "origin",
+        )
         report = bench.run_bench(mods, cfg.bench_seeds, opts)
         (run_dir / "bench.json").write_text(json.dumps(report, indent=1) + "\n")
         print(bench.format_table(report), flush=True)
