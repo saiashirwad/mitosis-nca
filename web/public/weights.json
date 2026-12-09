@@ -7,7 +7,8 @@
   "dna_hidden": 64,
   "sigma_near": 0.22,
   "sigma_far": 0.52,
-  "repel_r": 0.14,
+  "repel_r": 0.11,
+  "chemotaxis": 0.15,
   "total_floats": 75288,
   "offsets": {
     "encoder.point_mlp.0.weight": 0,

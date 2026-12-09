@@ -58,6 +58,26 @@ class DNAField(nn.Module):
         return self.net(torch.cat([coords, dna_exp], dim=-1)).squeeze(-1)
 
 
+class PointCloudField(nn.Module):
+    """Occupancy straight from the target point cloud: logit = (radius - nearest-point distance) / width.
+
+    Drop-in replacement for DNAField in MitosisNCA.step. The browser has the dropped mesh's points,
+    so it can evaluate the same function exactly (no ES, no lossy 48-float bottleneck).
+    """
+
+    def __init__(self, points: torch.Tensor, radius: float = 0.095, width: float = 0.05) -> None:
+        super().__init__()
+        self.points = points  # (B, M, D)
+        self.radius = radius
+        self.width = width
+
+    def forward(self, coords: torch.Tensor, dna: torch.Tensor) -> torch.Tensor:
+        # Fixed environment signal: no backprop through nearest-point distances (sharp, unstable).
+        with torch.no_grad():
+            d = torch.cdist(coords, self.points).min(dim=-1).values
+        return (self.radius - d) / self.width
+
+
 class MitosisNCA(nn.Module):
     """DNA-conditioned True Mitosis Neural Cellular Automaton in continuous 2D/3D space.
 
@@ -77,6 +97,7 @@ class MitosisNCA(nn.Module):
         sigma_near: float = 0.18,
         sigma_far: float = 0.45,
         repel_r: float = 0.105,
+        chemotaxis: float = 0.0,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -85,6 +106,9 @@ class MitosisNCA(nn.Module):
         self.sigma_near = sigma_near
         self.sigma_far = sigma_far
         self.repel_r = repel_r
+        # Fixed physics prior: cells drift up the DNAField occupancy gradient (from the stencil),
+        # so the grown shape follows the field that browser ES optimizes.
+        self.chemotaxis = chemotaxis
 
         # [h, mean_near, mean_far, grad_near, grad_far, log1p(dens), local_coord, dna_stencil, dna]
         stencil_dim = 1 + 2 * dim
@@ -222,7 +246,10 @@ class MitosisNCA(nn.Module):
 
         alive_col = alive.unsqueeze(-1)
         soft_wall = -0.25 * F.relu(pos.abs() - 1.2) * pos.sign()
-        step_disp = (dpos * upd_mask + 0.28 * f_rep + soft_wall) * alive_col
+        chemo = torch.stack(
+            [dna_stencil[..., 1 + 2 * a] - dna_stencil[..., 2 + 2 * a] for a in range(dim)], dim=-1
+        ) * (1.0 - dna_stencil[..., :1])
+        step_disp = (dpos * upd_mask + 0.28 * f_rep + self.chemotaxis * chemo + soft_wall) * alive_col
         pos_next = (pos + step_disp) * alive_col
 
         # Update chemistry: channels [0..dim) track local relative Hox coord; [dim..C) are free
@@ -371,6 +398,36 @@ def weighted_chamfer_loss(
     # 3) Cell count target (encourage growing up to ~n_tgt and self-limiting there)
     count_err = ((mass.sum(dim=1) / float(n_tgt)) - 1.0).pow(2).mean()
     return t2c + 1.35 * c2t, count_err
+
+
+def sinkhorn_loss(
+    pos: torch.Tensor,
+    alive: torch.Tensor,
+    mass: torch.Tensor,
+    target: torch.Tensor,
+    eps: float = 0.01,
+    iters: int = 50,
+) -> torch.Tensor:
+    """Entropic optimal-transport cost between living cells and target points.
+
+    Unlike Chamfer, each cell must carry an equal share of the target, so a blob that
+    covers the shape (many cells per target point, cells in holes) is penalised.
+    The transport plan is computed without grad (envelope theorem); grad flows via the cost.
+    """
+    w = mass * (alive > 0.5).to(pos.dtype)
+    a = w / w.sum(dim=1, keepdim=True).clamp(min=1e-6)  # (B, N)
+    b = torch.full(target.shape[:2], 1.0 / target.shape[1], device=pos.device, dtype=pos.dtype)
+    cost = torch.cdist(pos, target).pow(2)  # (B, N, M)
+    with torch.no_grad():
+        log_a = torch.log(a.clamp(min=1e-12)); log_b = torch.log(b)
+        dead = (a <= 0).unsqueeze(-1)
+        k = (-cost / eps).masked_fill(dead, -1e9)
+        f = torch.zeros_like(a); g = torch.zeros_like(b)
+        for _ in range(iters):
+            f = log_a - torch.logsumexp(k + g.unsqueeze(1), dim=2)
+            g = log_b - torch.logsumexp(k + f.unsqueeze(2), dim=1)
+        plan = torch.exp(k + f.unsqueeze(2) + g.unsqueeze(1)).masked_fill(dead, 0.0)
+    return (plan * cost).sum(dim=(1, 2)).mean()
 
 
 def amputate_batch(

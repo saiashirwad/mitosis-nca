@@ -52,9 +52,10 @@ def main() -> None:
         "channels": int(meta.get("channels", 16)),
         "hidden": int(meta.get("hidden", 128)),
         "dna_hidden": int(meta.get("dna_hidden", 64)),
-        "sigma_near": 0.22,
-        "sigma_far": 0.52,
-        "repel_r": 0.14,
+        "sigma_near": float(meta.get("sigma_near", 0.22)),
+        "sigma_far": float(meta.get("sigma_far", 0.52)),
+        "repel_r": float(meta.get("repel_r", 0.14)),
+        "chemotaxis": float(meta.get("chemotaxis", 0.0)),
         "total_floats": cursor,
         "offsets": offsets,
     }

@@ -93,7 +93,7 @@
       else if (id === 'creature') s = makeCreature3D();
       else s = makeStarfish3D();
       activeShape = id;
-      await sim.loadShapeAndTune(s, 60);
+      await sim.loadShapeAndTune(s, 600);
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : String(err);
     }
@@ -106,7 +106,7 @@
       const s = await parseUploaded3D(file);
       activeShape = 'custom';
       sim.resetCamera();
-      await sim.loadShapeAndTune(s, 80);
+      await sim.loadShapeAndTune(s, 600);
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : String(err);
     }
@@ -221,8 +221,8 @@
 <header class="masthead">
   <h1>Mitosis NCA · 3D</h1>
   <p>
-    1 seed cell divides into 256 in empty 3D space. Drop any <b>.glb / .obj / .ply</b> to evolve
-    its 48-float DNA live in TypeGPU · <b>Shift + drag</b> to amputate limbs.
+    1 seed cell divides into 256 in empty 3D space. Drop any <b>.glb / .obj / .ply</b> to fine-tune
+    its genome (DNA + field weights) live in TypeGPU · <b>Shift + drag</b> to amputate limbs.
   </p>
 
   <div class="readout">
@@ -230,14 +230,14 @@
     <span><i>Cells</i><b>{telemetry.aliveCount}</b>/256</span>
     <span><i>Step</i><b>{telemetry.step}</b></span>
     <span>
-      <i>DNA ES</i>
+      <i>Genome tune</i>
       <b class:live={telemetry.tuning}>
-        {telemetry.tuning ? `Gen ${telemetry.dnaGen}/${telemetry.dnaTotalGens}` : `Locked (${telemetry.dnaLoss.toFixed(3)})`}
+        {telemetry.tuning ? `Step ${telemetry.dnaGen}/${telemetry.dnaTotalGens}` : `Locked (${telemetry.dnaLoss.toFixed(3)})`}
       </b>
     </span>
   </div>
 
-  <div class="dna-strip" title="Live 48-float DNA genome evolved in TypeGPU">
+  <div class="dna-strip" title="Live 48-float DNA genome fine-tuned in TypeGPU">
     {#each telemetry.dnaPreview as v}
       <i style="height:{Math.max(2, Math.round(Math.abs(v) * 18))}px;opacity:{0.35 + Math.abs(v) * 0.65}"></i>
     {/each}
@@ -270,7 +270,7 @@
     </div>
     <div class="row">
       <button onclick={() => sim?.growFromOneSeed()}>1-Cell Regrow</button>
-      <button onclick={() => void sim?.refineDnaMore(80)}>+80 ES Gens</button>
+      <button onclick={() => void sim?.refineDnaMore(200)}>+200 Fine-tune Steps</button>
     </div>
   </div>
 
@@ -314,7 +314,7 @@
 </footer>
 
 {#if dropActive}
-  <div class="drop-zone">Drop .glb, .obj, or .ply to evolve 3D DNA in TypeGPU</div>
+  <div class="drop-zone">Drop .glb, .obj, or .ply to fine-tune a 3D genome in TypeGPU</div>
 {/if}
 
 {#if error}

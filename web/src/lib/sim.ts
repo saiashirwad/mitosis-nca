@@ -1,16 +1,12 @@
 import { clock, frames, readback } from '@typegpu/kit';
 import * as web from '@typegpu/kit/web';
 import tgpu, { d, std } from 'typegpu';
-import {
-  createGpuDnaTuner,
-  DNA_DIM,
-  DNA_H,
-  runShapeEncoder,
-  type WeightsManifest,
-} from './dna';
+import { DNA_DIM, DNA_H, runShapeEncoder, type WeightsManifest } from './dna';
+import { createGpuGenomeTrainer } from './genome';
 import { makeStarfish3D, TARGET_PTS, type TargetShape3D } from './shapes';
 
 const N_SLOTS = 256;
+const ADAM_STEPS_PER_FRAME = 20;
 const CHANNELS = 16;
 const HIDDEN = 128;
 const DIM = 3;
@@ -24,7 +20,7 @@ const SimParams = d.struct({
   step: d.u32,
   showGhost: d.u32,
   maxBirths: d.u32,
-  _pad0: d.u32,
+  chemotaxis: d.f32,
   sigmaNear: d.f32,
   sigmaFar: d.f32,
   repelR: d.f32,
@@ -293,10 +289,12 @@ export const stepCellsFn = tgpu.computeFn({
     -0.25 * std.max(std.abs(selfP.y) - 1.2, 0.0) * std.sign(selfP.y),
     -0.25 * std.max(std.abs(selfP.z) - 1.2, 0.0) * std.sign(selfP.z),
   );
+  // Chemotaxis: drift up the DNAField occupancy gradient (matches MitosisNCA.chemotaxis)
+  const chemoK = p.chemotaxis * (1.0 - z[149]);
   const disp = d.vec3f(
-    dpos.x + 0.28 * fRep.x + softWall.x,
-    dpos.y + 0.28 * fRep.y + softWall.y,
-    dpos.z + 0.28 * fRep.z + softWall.z,
+    dpos.x + 0.28 * fRep.x + softWall.x + chemoK * (z[150] - z[151]),
+    dpos.y + 0.28 * fRep.y + softWall.y + chemoK * (z[152] - z[153]),
+    dpos.z + 0.28 * fRep.z + softWall.z + chemoK * (z[154] - z[155]),
   );
   stepLayout.$.posOut[i] = d.vec4f(selfP.x + disp.x, selfP.y + disp.y, selfP.z + disp.z, 1.0);
 
@@ -651,8 +649,8 @@ export interface MitosisSim3D {
   zoomBy(delta: number): void;
   resetCamera(): void;
   amputateBrush(px: number, py: number, radiusPx: number, width: number, height: number): number;
-  loadShapeAndTune(shape: TargetShape3D, esGens?: number): Promise<void>;
-  refineDnaMore(extraGens?: number): Promise<void>;
+  loadShapeAndTune(shape: TargetShape3D, adamSteps?: number): Promise<void>;
+  refineDnaMore(extraSteps?: number): Promise<void>;
   destroy(): void;
 }
 
@@ -696,7 +694,7 @@ export async function createMitosisSim3D(
   const paramsUni = root.createUniform(SimParams);
 
   root.device.queue.writeBuffer(root.unwrap(weightsBuf), 0, weightsArr);
-  const dnaTuner = createGpuDnaTuner(root, weightsBuf, manifest);
+  const genome = createGpuGenomeTrainer(root, weightsBuf, dnaBuf, manifest, targetBuf);
 
   const stepPipeline = root.createComputePipeline({ compute: stepCellsFn });
   const mitosisPipeline = root.createComputePipeline({ compute: mitosisPassFn });
@@ -768,9 +766,10 @@ export async function createMitosisSim3D(
   let pendingSteps = 0;
   let tuning = false;
   let dnaGen = 0;
-  let dnaTotalGens = 60;
+  let dnaTotalGens = 600;
   let dnaLoss = 0;
   let tuneToken = 0;
+  let tuneResolve: (() => void) | null = null;
 
   let yaw = 0.55;
   let pitch = 0.28;
@@ -782,6 +781,17 @@ export async function createMitosisSim3D(
 
   const posProbe = readback.create(root, posBuf[0], {
     hz: 12,
+    bytes: true,
+    decode: (bytes) => new Float32Array(bytes.slice(0)),
+  });
+
+  const lossProbe = readback.create(root, genome.lossBuf, {
+    hz: 8,
+    bytes: true,
+    decode: (bytes) => new Float32Array(bytes.slice(0))[0],
+  });
+  const dnaProbe = readback.create(root, dnaBuf, {
+    hz: 8,
     bytes: true,
     decode: (bytes) => new Float32Array(bytes.slice(0)),
   });
@@ -815,7 +825,7 @@ export async function createMitosisSim3D(
       step,
       showGhost: showGhost ? 1 : 0,
       maxBirths: 12,
-      _pad0: 0,
+      chemotaxis: manifest.chemotaxis ?? 0,
       sigmaNear: manifest.sigma_near,
       sigmaFar: manifest.sigma_far,
       repelR: manifest.repel_r,
@@ -873,41 +883,29 @@ export async function createMitosisSim3D(
     root.device.queue.writeBuffer(root.unwrap(targetBuf), 0, tgt4);
   }
 
-  async function tuneShape(s: TargetShape3D, esGens = 60, fromCurrent = false) {
+  /** Fine-tune the DNAField weights + DNA by Adam on the GPU, spread over frames. */
+  function tuneShape(s: TargetShape3D, adamSteps = 600, fromCurrent = false): Promise<void> {
     const myToken = ++tuneToken;
+    tuneResolve?.();
     uploadTargetGhost(s);
-    const dna0 = fromCurrent ? currentDna : runShapeEncoder(s.pts, weightsArr, manifest.offsets);
-    currentDna.set(dna0);
-    root.device.queue.writeBuffer(root.unwrap(dnaBuf), 0, currentDna);
-    if (!fromCurrent) seedOneCell();
-
-    tuning = true;
-    dnaGen = 0;
-    dnaTotalGens = esGens;
-    emitTelemetry();
-
-    const finalDna = await dnaTuner.evolve(
-      s.pts,
-      dna0,
-      esGens,
-      (best, g, total, loss) => {
-        if (myToken !== tuneToken) return;
-        currentDna.set(best);
-        dnaGen = g;
-        dnaTotalGens = total;
-        dnaLoss = loss;
-        root.device.queue.writeBuffer(root.unwrap(dnaBuf), 0, currentDna);
-        emitTelemetry();
-      },
-      () => myToken !== tuneToken,
-    );
-
-    if (myToken === tuneToken) {
-      currentDna.set(finalDna);
+    if (fromCurrent) {
+      dnaTotalGens = dnaGen + adamSteps;
+    } else {
+      currentDna.set(runShapeEncoder(s.pts, weightsArr, manifest.offsets));
       root.device.queue.writeBuffer(root.unwrap(dnaBuf), 0, currentDna);
-      tuning = false;
-      emitTelemetry();
+      genome.reset();
+      seedOneCell();
+      dnaGen = 0;
+      dnaTotalGens = adamSteps;
     }
+    tuning = true;
+    emitTelemetry();
+    return new Promise<void>((resolve) => {
+      tuneResolve = () => {
+        if (myToken === tuneToken) tuning = false;
+        resolve();
+      };
+    });
   }
 
   const simClock = clock.fixedStep({ step: 1 / 12, maxSteps: 2 });
@@ -917,6 +915,22 @@ export async function createMitosisSim3D(
     yaw += (targetYaw - yaw) * damp;
     pitch += (targetPitch - pitch) * damp;
     dist += (targetDist - dist) * damp;
+
+    if (tuning) {
+      const n = Math.min(ADAM_STEPS_PER_FRAME, dnaTotalGens - dnaGen);
+      if (n > 0) {
+        genome.step(frame.encoder, n);
+        dnaGen += n;
+      }
+      if (dnaGen >= dnaTotalGens) {
+        tuning = false;
+        tuneResolve?.();
+        tuneResolve = null;
+      }
+      emitTelemetry();
+    }
+    lossProbe.capture(frame);
+    dnaProbe.capture(frame);
 
     const toRun = simClock.update(frame.dt) + pendingSteps;
     pendingSteps = 0;
@@ -963,6 +977,11 @@ export async function createMitosisSim3D(
     rpass.draw(6, N_SLOTS);
     rpass.end();
 
+    const lossSample = lossProbe.take();
+    if (lossSample !== undefined && lossSample !== null) dnaLoss = lossSample;
+    const dnaSample = dnaProbe.take();
+    if (dnaSample) currentDna.set(dnaSample);
+
     const sample = posProbe.take();
     if (sample) {
       latestPos.set(sample);
@@ -974,7 +993,7 @@ export async function createMitosisSim3D(
   });
 
   const anim = frames.animate(loop);
-  void tuneShape(shape, 60, false);
+  void tuneShape(shape, 600, false);
 
   return {
     setPlaying(playing: boolean) {
@@ -1041,18 +1060,21 @@ export async function createMitosisSim3D(
       }
       return killed;
     },
-    async loadShapeAndTune(s: TargetShape3D, esGens = 60) {
-      await tuneShape(s, esGens, false);
+    async loadShapeAndTune(s: TargetShape3D, adamSteps = 600) {
+      await tuneShape(s, adamSteps, false);
     },
-    async refineDnaMore(extraGens = 80) {
-      await tuneShape(shape, extraGens, true);
+    async refineDnaMore(extraSteps = 200) {
+      await tuneShape(shape, extraSteps, true);
     },
     destroy() {
       tuneToken++;
       anim.destroy();
       loop.destroy();
       posProbe.destroy();
-      dnaTuner.destroy();
+      tuneToken++;
+      lossProbe.destroy();
+      dnaProbe.destroy();
+      genome.destroy();
       surf.destroy();
       root.destroy();
     },
