@@ -407,3 +407,74 @@ Render (docs/media/v5/c6_finetune_fill.png): the twoblobs gain is only ~4-5 stra
 mug/letterE look the same except ft30 mug cavity a bit more ragged. Recommendation: keep fill_attract eval-only (s1.5, rho 1.5, K128)
 if used at all; do not spend more compute on fine-tuning it. No control for this exact recipe without fill was run (v5_C1ctrl
 is a different recipe: 800 steps, selected ckpt).
+
+## C7. Point-cloud field in the browser (eval-only on v4_ptsG), branch exp/v5-c7-pointcloud-field-in-browser
+
+**What changed:** bench.py `--field-mode points|oracle|fit` + `--pc-radius/--pc-width`; PointCloudField built from the SAME
+256 input points the browser gets, z from the encoder, NO genome fit (`points`). `oracle` = PointCloudField on the dense
+8192-pt reference (upper bound, NOT shippable). scripts/render_field.py renders ref / fitted / pointcloud (docs/media/v5/c7_*.png).
+Merged exp/v5-c6-long-range-chemotaxis first (fill flags). No training; model v4_ptsG; local MPS.
+The rollout with no fit is deterministic at fire 1, so seed std is exactly 0 for pointcloud (8 seeds = 1 run); only the fitted
+baseline has seed variance (per-shape std 0.0004-0.004 chamfer, mean-over-shapes norm chamfer 1.528 (3 seeds) vs 1.537 (8)).
+The differences below are therefore deterministic, but they are per-SHAPE effects on 10 shapes (see per-shape swings), and this
+bench is also the test set: the sweep was kept to 12 (radius, width) points and the choice below is by mean over all 10 shapes.
+
+Commands: `.venv/bin/python scripts/bench.py --seeds 3 --field-mode points [--pc-radius R --pc-width W] [--seed-mode centroid]
+[--fill-attract 1.5 --fill-k 128 --fill-rho 1.5] --out runs/bench/v5_C7_<name>.json`; baseline `--seeds 8 --out runs/bench/v5_C7_fit8.json`.
+
+### Radius/width sweep (field = 256 input points; mean over 10 shapes; norm = chamfer/floor)
+| radius \ width | 0.03 | 0.05 | 0.08 | 0.12 | 0.2 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 0.07 | 1.580 | 1.306 | 1.249 | 1.308 | 1.482 |
+| 0.095 (training value) | 1.505 | **1.466** | 1.249 | 1.318 | - |
+| 0.12 | 1.491 | 1.482 | 1.247 | - | - |
+
+Fitted field baseline: 1.537 (8 seeds), 1.528 (3). Training-default pointcloud (0.095/0.05): 1.466. Reference: v5_C1ctrl 1.543.
+WARNING: the w 0.08 jump (1.47 -> 1.25) is almost entirely twoblobs (3.91 -> 1.40): a wider field lets a trickle (~14 cells) cross
+the gap to blob 2. Excluding twoblobs, w 0.08 is 1.232, i.e. same as fitted (1.234) and worse than w 0.05 (1.195). Do not read it as a general gain.
+
+### Headline (mean over 10 shapes, chamfer/floor; outside fraction; regrow chamfer)
+| config | norm all | norm w/o twoblobs | outside | regrow chamfer | seeds |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| v4_ptsG fitted (browser today) | 1.537 | 1.234 | 0.275 | 0.0548 | 8 |
+| v5_C1ctrl (other agent) | 1.543 | - | 0.284 | 0.0499 | 3 |
+| pointcloud 256 pts, r.095 w.05 | 1.466 | 1.195 | 0.262 | 0.0538 | 8 (det.) |
+| pointcloud 256 pts, r.095 w.08 | 1.249 | 1.232 | 0.303 | 0.0469 | 8 (det.) |
+| ORACLE dense ref, r.095 w.05 | 1.397 | 1.117 | 0.254 | 0.0506 | 3 |
+| ORACLE dense ref, r.095 w.08 | 1.186 | 1.165 | 0.291 | 0.0440 | 3 |
+| fitted + fill (1.5/k128/rho1.5) | 1.309 | 1.237 | 0.293 | 0.0499 | 3 |
+| pointcloud w.05 + fill | **1.227** | 1.192 | 0.266 | 0.0457 | 3 |
+| pointcloud w.08 + fill | 1.282 | 1.281 | 0.317 | 0.0486 | 3 |
+| pointcloud w.05 + centroid seed | 1.490 | 1.203 | 0.263 | 0.0539 | 3 |
+| pointcloud w.08 + centroid seed | 1.240 | 1.225 | 0.291 | 0.0470 | 3 |
+| pointcloud w.08 + fill + centroid | 1.283 | 1.278 | 0.311 | 0.0486 | 3 |
+| fitted + centroid / fitted + fill + centroid | 1.524 / 1.300 | 1.253 / 1.242 | 0.292 / 0.286 | 0.0550 / 0.0494 | 3 |
+
+### Per-shape chamfer/floor
+| shape | fitted (8 seeds, ± std) | pc w.05 | pc w.08 | oracle w.08 | pc w.05 + fill |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| bunny | 1.65 ± 0.03 | 1.44 | 1.47 | 1.46 | 1.44 |
+| teapot | 1.51 ± 0.04 | 1.39 | 1.42 | 1.41 | 1.39 |
+| starfish3d | 1.02 ± 0.01 | 1.06 | 1.09 | 1.01 | 1.06 |
+| torus | 1.17 ± 0.01 | 1.28 | 1.27 | 1.12 | 1.23 |
+| helix | 1.08 ± 0.02 | 1.10 | 1.15 | 1.12 | 1.09 |
+| trefoil | 1.15 ± 0.02 | 1.05 | 1.08 | 1.03 | 1.05 |
+| mug | 1.04 ± 0.02 | 1.16 | 1.17 | 0.99 | 1.18 |
+| letterE | 1.41 ± 0.03 | 1.24 | 1.32 | 1.33 | 1.23 |
+| twoblobs | 4.26 ± 0.13 | 3.91 | 1.40 | 1.38 | 1.54 |
+| plate_hole | 1.08 ± 0.02 | 1.04 | 1.11 | 1.01 | 1.05 |
+
+### Renders (docs/media/v5/c7_{torus,helix,letterE,bunny,twoblobs}.png; fitted | pc w.05 | pc w.08)
+Stranded clusters are NOT gone. Torus: both pointcloud columns still leave scattered cells inside the hole (2-3 stray cells at the
+centre, many cells off the ring) and look more diffuse than fitted (norm 1.28 vs 1.17 = worse). Helix: similar, a bit looser, cells
+spill off the tube. letterE: pointcloud fills the bars/gaps better (1.24 vs 1.41), visibly neater at w.05. bunny: still a blob (surface
+reference vs volume filling; 1.44 vs 1.65). twoblobs: blob 2 empty at w.05; at w.08 a thin cluster of ~14 cells reaches it.
+Cause: the field is now accurate, but the NCA (trained on this field at r.095/w.05) is limited by transport/stranding, not field quality;
+the oracle (perfect dense field) only reaches 1.40 (w.05) / 1.19 (w.08), so the field accounts for at most ~0.14 of the 0.54 above floor.
+
+### Verdict
+- Pointcloud-from-256-points (default r.095 w.05) beats the fitted field modestly: 1.466 vs 1.537 (-0.07), mostly bunny/teapot/letterE/trefoil/twoblobs, hurting torus/mug/starfish by 0.06-0.12. Not a clear win per shape; shape-level swings exceed the mean gain.
+- It removes the 600-step fit entirely (browser latency, determinism) at no loss on the headline, which is the main reason to ship it. Regrow is the same (0.0538 vs 0.0548).
+- Best honest combo: pointcloud w.05 + fill_attract: 1.227 vs fitted + fill 1.309 (3 seeds each; fitted+fill is C6's recommendation). Regrow chamfer 0.0457 vs 0.0499.
+- Width 0.08: only a twoblobs effect, do not tune width on this bench. Centroid seeding: no effect (+/-0.01).
+- The oracle gap (1.40 vs 1.47 for w.05) shows the field is not the main bottleneck; remaining error is cell transport (stranding), which needs NCA dynamics/training changes.
