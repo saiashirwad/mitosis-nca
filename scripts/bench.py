@@ -35,7 +35,12 @@ from mitosis_nca.model import (
     dna_field_loss,
     weighted_chamfer_loss,
 )
-from mitosis_nca.shapes3d import _fps_3d, starfish3d_inside, torus_inside
+from mitosis_nca.shapes3d import (
+    _fps_3d,
+    sample_procedural_3d_shape,
+    starfish3d_inside,
+    torus_inside,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -230,6 +235,8 @@ class Models:
     dfd: DNAField
     nca: MitosisNCA
     meta: dict
+    mean_z: torch.Tensor | None = None
+    """Cached mean encoder z over the training pool (see train_pool_mean_z)."""
 
 
 def load_models(ckpt: Path, device: torch.device) -> Models:
@@ -276,6 +283,31 @@ def fit_genome(dfd: DNAField, z0: torch.Tensor, tgt: torch.Tensor, steps: int):
             with torch.no_grad():
                 z.clamp_(-1, 1)  # browser clamps every step
     return f.eval(), z.detach()
+
+
+def train_pool_mean_z(models: Models, pool_size: int = 512, surface_frac: float = 0.25):
+    """Mean encoder z over a training-like pool: pool_size procedural shapes (rng seed 42, as
+    train_3d's default), surface_frac of them shellified (v4_ptsG: 0.25), 256 points each.
+    No rotation augmentation. Cached on models.mean_z. Returns (1, Z)."""
+    if models.mean_z is None:
+        rng = np.random.default_rng(42)
+        shapes = []
+        for _ in range(pool_size):
+            if rng.random() < surface_frac:
+                dense = sample_procedural_3d_shape(1024, rng)
+                d2 = ((dense[:, None] - dense[None]) ** 2).sum(-1)
+                np.fill_diagonal(d2, np.inf)
+                knn = np.argpartition(d2, 8, axis=1)[:, :8]
+                asym = np.linalg.norm(dense[knn].mean(axis=1) - dense, axis=1)
+                keep = np.argsort(-asym)[: 2 * N_INPUT]
+                shapes.append(_fps_3d(dense[keep], N_INPUT).astype(np.float32))
+            else:
+                shapes.append(sample_procedural_3d_shape(N_INPUT, rng).astype(np.float32))
+        dev = next(models.nca.parameters()).device
+        with torch.no_grad():
+            z = models.enc(torch.from_numpy(np.stack(shapes)).to(dev))
+        models.mean_z = z.mean(dim=0, keepdim=True)
+    return models.mean_z
 
 
 @contextlib.contextmanager
@@ -345,6 +377,78 @@ def amputate_x(state, q: float = AMPUTATE_KEEP_Q):
     return pos, h, alive, mass
 
 
+class RandomDivMLP(torch.nn.Module):
+    """Replaces the NCA's cell_mlp for the no-learned-NCA baseline (ablation B1).
+
+    dh = 0, dpos = 0 (raw 0 -> tanh 0), bud_dh = 0; division random: before every step the caller
+    sets .alive and .k, and exactly k random living cells get div_logit +10 (all others -10) with
+    random bud directions. Steric repulsion, chemotaxis, soft wall and the step's own bookkeeping
+    are untouched."""
+
+    def __init__(self, channels: int, dim: int) -> None:
+        super().__init__()
+        self.c, self.dim = channels, dim
+        self.alive: torch.Tensor | None = None
+        self.k = 0
+
+    def forward(self, percept: torch.Tensor) -> torch.Tensor:
+        bsz, n, _ = percept.shape
+        raw = percept.new_zeros(bsz, n, 2 * self.c + 2 * self.dim + 1)
+        i = self.c + self.dim
+        raw[..., i] = -10.0
+        raw[..., i + 1 : i + 1 + self.dim] = torch.randn(bsz, n, self.dim, device=percept.device)
+        live = torch.nonzero(self.alive[0] > 0.5).squeeze(-1)
+        k = min(self.k, live.numel())
+        if k > 0:
+            raw[0, live[torch.randperm(live.numel(), device=live.device)[:k]], i] = 10.0
+        return raw
+
+
+class BoundField(torch.nn.Module):
+    """Ignores the dna argument and always uses its own z (lets the NCA see a different z)."""
+
+    def __init__(self, field, z: torch.Tensor) -> None:
+        super().__init__()
+        self.field, self.z = field, z
+
+    def forward(self, coords: torch.Tensor, dna: torch.Tensor) -> torch.Tensor:
+        return self.field(coords, self.z.expand(coords.shape[0], -1))
+
+
+@torch.no_grad()
+def grow_loop(
+    nca: MitosisNCA,
+    field,
+    z: torch.Tensor,
+    steps: int,
+    state,
+    max_births: int,
+    fire_rate: float = 1.0,
+    births: list[int] | None = None,
+    record: list[int] | None = None,
+):
+    """Step-by-step grow (same as grow()). record: append per-step birth counts. births: per-step
+    birth schedule for a RandomDivMLP nca (nca.cell_mlp)."""
+    pos, h, alive, mass = state
+    for t in range(steps):
+        if births is not None:
+            nca.cell_mlp.alive, nca.cell_mlp.k = alive, births[t]
+        pos, h, alive, mass, nb = nca.step(
+            pos, h, alive, mass, z, field, max_births=max_births, fire_rate=fire_rate
+        )
+        if record is not None:
+            record.append(nb)
+    return pos, h, alive, mass
+
+
+@torch.no_grad()
+def max_field_point(field, z: torch.Tensor, n: int = 33, bound: float = 1.0) -> torch.Tensor:
+    """Grid point of highest fitted-field logit, (3,)."""
+    g = torch.linspace(-bound, bound, n, device=z.device)
+    grid = torch.stack(torch.meshgrid(g, g, g, indexing="ij"), dim=-1).reshape(1, -1, 3)
+    return grid[0, field(grid, z).argmax()]
+
+
 @dataclass
 class RunOpts:
     steps: int = 90
@@ -356,6 +460,16 @@ class RunOpts:
     """Std of noise added to the encoder z before the fit (browser: 0)."""
     field_mode: str = "fit"
     """'fit' = browser pipeline; 'frozen' = un-fitted DNAField; 'points' = PointCloudField."""
+    nca_mode: str = "learned"
+    """'learned' = the checkpoint's NCA; 'physics' = RandomDivMLP baseline (ablation B1)."""
+    nca_z: str = "fit"
+    """z the NCA sees: 'fit' (fitted z, default), 'zero', or 'mean' (mean training-pool encoder z).
+    The field always uses the fitted z (ablation B2)."""
+    z_init: str = "enc"
+    """Start of the genome fit: 'enc' = encoder z (default) or 'mean' = mean pool z (B3)."""
+    seed_mode: str = "origin"
+    """'origin' (default), 'centroid' (input point nearest the input centroid), 'maxfield'
+    (grid point of max fitted-field logit) (B4)."""
 
 
 def run_shape(
@@ -379,6 +493,8 @@ def run_shape(
     ref = torch.from_numpy(shape.ref).to(dev)
     with torch.no_grad():
         z0 = models.enc(inp) if z is None else z.to(dev)
+        if opts.z_init == "mean":
+            z0 = train_pool_mean_z(models).to(dev)
         if opts.z_noise > 0:
             z0 = (z0 + opts.z_noise * torch.randn_like(z0)).clamp(-1, 1)
     if field is not None:
@@ -389,9 +505,37 @@ def run_shape(
         fld, zf = PointCloudField(inp), z0
     else:
         fld, zf = models.dfd, z0
-    state = grow(
-        models.nca, fld, zf, opts.steps, max_births=opts.max_births, fire_rate=opts.fire_rate
-    )
+    nca, fz, ffld = models.nca, zf, fld
+    if opts.nca_z != "fit":
+        fz = torch.zeros_like(zf) if opts.nca_z == "zero" else train_pool_mean_z(models).to(dev)
+        ffld = BoundField(fld, zf)
+    seed_pos = None
+    if opts.seed_mode == "centroid":
+        c = inp[0].mean(dim=0, keepdim=True)
+        seed_pos = inp[0][torch.cdist(c, inp[0]).argmin()]
+    elif opts.seed_mode == "maxfield":
+        seed_pos = max_field_point(fld, zf)
+    if seed_pos is not None:
+        out_seed = [round(float(v), 3) for v in seed_pos]
+    state0 = nca.init_embryo(1, N_INPUT, dev, seed_pos=seed_pos)
+    sched1: list[int] = []
+    sched2: list[int] = []
+    if opts.nca_mode == "physics":
+        # Record the learned NCA's per-step births on this field, then replay them randomly.
+        st = grow_loop(
+            nca, ffld, fz, opts.steps, state0, opts.max_births, opts.fire_rate, record=sched1
+        )
+        grow_loop(
+            nca, ffld, fz, opts.regrow_steps, amputate_x(st), opts.max_births, opts.fire_rate,
+            record=sched2,
+        )
+        nca = copy.deepcopy(nca)
+        nca.cell_mlp = RandomDivMLP(nca.channels, nca.dim)
+        state = grow_loop(
+            nca, ffld, fz, opts.steps, state0, opts.max_births, opts.fire_rate, births=sched1
+        )
+    else:
+        state = grow_loop(nca, ffld, fz, opts.steps, state0, opts.max_births, opts.fire_rate)
     pos, _, alive, mass = state
     live = alive[0] > 0.5
     out = cloud_metrics(pos[0][live], ref, shape.thr)
@@ -399,16 +543,13 @@ def run_shape(
     out["n_cells"] = int(live.sum())
     cut = amputate_x(state)
     out["n_after_cut"] = int((cut[2][0] > 0.5).sum())
-    rg = grow(
-        models.nca,
-        fld,
-        zf,
-        opts.regrow_steps,
-        state=cut,
-        max_births=opts.max_births,
-        fire_rate=opts.fire_rate,
+    rg = grow_loop(
+        nca, ffld, fz, opts.regrow_steps, cut, opts.max_births, opts.fire_rate,
+        births=sched2 if opts.nca_mode == "physics" else None,
     )
     rlive = rg[2][0] > 0.5
+    if seed_pos is not None:
+        out["seed"] = out_seed
     out["regrow_chamfer"] = cloud_metrics(rg[0][0][rlive], ref, shape.thr)["chamfer"]
     out["n_regrown"] = int(rlive.sum())
     if return_cells:
@@ -559,6 +700,16 @@ class BenchConfig:
     fit_steps: int = 600
     steps: int = 90
     z_noise: float = 0.0
+    nca_mode: str = "learned"
+    """'learned' or 'physics' (B1: zero dpos/dh, random division at the learned birth schedule)."""
+    nca_z: str = "fit"
+    """z fed to the NCA: 'fit' (default), 'zero' (B2) or 'mean' (B2b)."""
+    z_init: str = "enc"
+    """Genome-fit start: 'enc' (default) or 'mean' pool z (B3)."""
+    seed_mode: str = "origin"
+    """Seed position: 'origin' (default), 'centroid', 'maxfield' (B4)."""
+    shapes: list[str] | None = None
+    """Subset of shapes (default all 10)."""
     out: Path | None = None
     """JSON output path (default runs/bench/<ckpt dir name>.json)."""
 
@@ -567,9 +718,17 @@ def main() -> None:
     cfg = tyro.cli(BenchConfig)
     dev = pick_device()
     models = load_models(cfg.ckpt, dev)
-    opts = RunOpts(steps=cfg.steps, fit_steps=cfg.fit_steps, z_noise=cfg.z_noise)
+    opts = RunOpts(
+        steps=cfg.steps,
+        fit_steps=cfg.fit_steps,
+        z_noise=cfg.z_noise,
+        nca_mode=cfg.nca_mode,
+        nca_z=cfg.nca_z,
+        z_init=cfg.z_init,
+        seed_mode=cfg.seed_mode,
+    )
     print(f"bench {BENCH_VERSION} ckpt={cfg.ckpt} device={dev} physics={models.meta}", flush=True)
-    res = run_bench(models, cfg.seeds, opts)
+    res = run_bench(models, cfg.seeds, opts, names=cfg.shapes)
     res["ckpt"] = str(cfg.ckpt)
     res["device"] = str(dev)
     out = cfg.out or ROOT_DIR / "runs/bench" / f"{cfg.ckpt.parent.name}.json"

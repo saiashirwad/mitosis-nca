@@ -132,9 +132,17 @@ class MitosisNCA(nn.Module):
         )
 
     def init_embryo(
-        self, batch_size: int, max_cells: int, device: torch.device | str
+        self,
+        batch_size: int,
+        max_cells: int,
+        device: torch.device | str,
+        seed_pos: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Initialize B single-cell seeds at origin: (pos, h, alive, mass)."""
+        """Initialize B single-cell seeds (default at origin): (pos, h, alive, mass).
+
+        seed_pos: optional (D,) or (B, D) seed position. The Hox coord channels h[..., :dim] equal
+        the position (the field frame), so both are set to it.
+        """
         pos = torch.zeros((batch_size, max_cells, self.dim), dtype=torch.float32, device=device)
         h = torch.zeros((batch_size, max_cells, self.channels), dtype=torch.float32, device=device)
         alive = torch.zeros((batch_size, max_cells), dtype=torch.float32, device=device)
@@ -144,6 +152,10 @@ class MitosisNCA(nn.Module):
         alive[:, 0] = 1.0
         mass[:, 0] = 1.0
         h[:, 0, self.dim] = 1.0
+        if seed_pos is not None:
+            sp = torch.as_tensor(seed_pos, dtype=torch.float32, device=device).reshape(-1, self.dim)
+            pos[:, 0] = sp
+            h[:, 0, : self.dim] = sp
         return pos, h, alive, mass
 
     def step(

@@ -99,3 +99,120 @@ Full tables / outside / legacy for the other two: runs/bench/*.json (gitignored)
   (fit 600, 90 steps; --bench-seeds, default 1; writes runs/<run>/bench.json + summary.json).
   Smoke test: train_3d.py --steps 3 --init-from runs/v4_ptsG/model.pt ran end to end (val + bench).
 - shapes3d.py: starfish/torus inside-functions exposed (no behaviour change).
+
+
+## B. Eval-only ablations of v4_ptsG (no training)
+
+**What changed:** bench.py got RunOpts / CLI flags (defaults reproduce A1 exactly; verified bunny and
+twoblobs against runs/bench/v4_ptsG.json): `--nca-mode physics`, `--nca-z zero|mean`,
+`--z-init mean`, `--seed-mode centroid|maxfield`, `--fit-steps`, `--shapes`.
+model.py: `init_embryo(..., seed_pos=None)` optional seed position (default unchanged; the Hox coord
+h[:, 0, :3] is set equal to the position, since coord = field-frame position).
+Commands (3 seeds, all 10 shapes, checkpoint runs/v4_ptsG/model.pt, each ~25-50 s):
+`.venv/bin/python scripts/bench.py <flags> --out runs/bench/v5B_<name>.json` with flags
+B1 `--nca-mode physics`; B2 `--nca-z zero`; B2b `--nca-z mean`; B3 `--fit-steps {0,100,300}` and
+`--z-init mean --fit-steps {0,100,300,600}`; B4 `--seed-mode centroid` / `maxfield`.
+Per-run json in runs/bench/v5B_*.json (gitignored).
+
+**Definitions.**
+- B1 physics baseline: the cell MLP is replaced by RandomDivMLP: dh=0, dpos=0, bud_dh=0; per step exactly k
+  random living cells divide (random bud direction), where k = the learned NCA's per-step birth count on
+  the same fitted field (recorded separately for the 90 grow and 36 regrow steps). Steric repulsion,
+  chemotaxis (0.15), soft wall unchanged. Random division makes its seed std real (not only fit noise).
+- B2 / B2b: NCA input dna = 0 / mean encoder z over a training-like pool (512 procedural shapes, rng 42,
+  25% shellified, 256 pts, no rotation); the field still uses the fitted z (BoundField wrapper).
+- B3: fit starts from mean z instead of encoder z (encoder unused for the field init); NCA gets the
+  fitted z as usual. fit0 = un-fitted DNAField at its start z (deterministic, std 0).
+- B4 centroid: seed at the input point nearest the input centroid; maxfield: seed at the max-logit point of
+  the fitted field on a 33^3 grid in [-1,1]. Default seed is the origin (= input centroid by normalisation).
+- Headline = chamfer/floor (iid floor) averaged over the 10 shapes; "± std" is the std over the 3 seeds of
+  that shape-mean. Seed noise is only the fit sampling, so it understates training-run variance.
+
+### Summary (mean over all 10 shapes; base = v4_ptsG, same as A1)
+| config | chamfer/floor all (mean±std seeds) | readme4 | ood | outside | regrow/floor | c2r | r2c |
+|:--|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
+| base | 1.528 ± 0.019 | 1.33 | 1.66 | 0.276 | 1.535 ± 0.014 | 0.0257 | 0.0830 |
+| B1_physics | 2.338 ± 0.063 | 1.86 | 2.66 | 0.342 | 2.863 ± 0.057 | 0.0313 | 0.1333 |
+| B2_zero | 2.103 ± 0.033 | 1.73 | 2.35 | 0.309 | 2.077 ± 0.009 | 0.0272 | 0.1231 |
+| B2b_meanz | 1.493 ± 0.093 | 1.39 | 1.56 | 0.319 | 1.627 ± 0.015 | 0.0278 | 0.0798 |
+| B3_enc_fit0 | 2.238 ± 0.000 | 2.20 | 2.26 | 0.574 | 2.235 ± 0.000 | 0.0737 | 0.0846 |
+| B3_enc_fit100 | 1.664 ± 0.015 | 1.40 | 1.84 | 0.341 | 1.686 ± 0.007 | 0.0335 | 0.0843 |
+| B3_enc_fit300 | 1.553 ± 0.002 | 1.33 | 1.70 | 0.290 | 1.554 ± 0.008 | 0.0269 | 0.0835 |
+| B3_mean_fit0 | 3.870 ± 0.000 | 3.26 | 4.28 | 0.779 | 3.843 ± 0.000 | 0.1178 | 0.1587 |
+| B3_mean_fit100 | 1.814 ± 0.017 | 1.48 | 2.03 | 0.389 | 1.814 ± 0.012 | 0.0378 | 0.0913 |
+| B3_mean_fit300 | 1.653 ± 0.003 | 1.40 | 1.82 | 0.320 | 1.653 ± 0.002 | 0.0294 | 0.0889 |
+| B3_mean_fit600 | 1.617 ± 0.008 | 1.40 | 1.76 | 0.293 | 1.624 ± 0.000 | 0.0269 | 0.0887 |
+| B4_centroid | 1.524 ± 0.007 | 1.32 | 1.66 | 0.292 | 1.546 ± 0.012 | 0.0264 | 0.0825 |
+| B4_maxfield | 1.539 ± 0.010 | 1.33 | 1.68 | 0.277 | 1.557 ± 0.005 | 0.0261 | 0.0835 |
+
+per-shape chamfer/floor
+| shape | base | B1_physics | B2_zero | B2b_meanz | B3_enc_fit0 | B3_enc_fit100 | B3_enc_fit300 | B3_mean_fit0 | B3_mean_fit100 | B3_mean_fit300 | B3_mean_fit600 | B4_centroid | B4_maxfield |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| bunny | 1.63 | 2.79 | 2.09 | 1.66 | 2.84 | 1.86 | 1.64 | 3.73 | 1.91 | 1.72 | 1.68 | 1.62 | 1.63 |
+| teapot | 1.50 | 2.14 | 1.77 | 1.48 | 3.40 | 1.53 | 1.52 | 3.38 | 1.50 | 1.50 | 1.50 | 1.50 | 1.50 |
+| starfish3d | 1.01 | 1.27 | 1.45 | 1.04 | 1.50 | 1.09 | 1.03 | 2.42 | 1.22 | 1.04 | 1.03 | 1.01 | 1.01 |
+| torus | 1.16 | 1.23 | 1.61 | 1.36 | 1.07 | 1.12 | 1.12 | 3.50 | 1.32 | 1.35 | 1.37 | 1.16 | 1.16 |
+| helix | 1.09 | 2.51 | 1.76 | 1.13 | 2.51 | 1.52 | 1.17 | 3.63 | 1.62 | 1.29 | 1.13 | 1.27 | 1.11 |
+| trefoil | 1.14 | 2.65 | 2.23 | 1.24 | 2.68 | 1.57 | 1.27 | 3.81 | 1.97 | 1.42 | 1.20 | 1.15 | 1.16 |
+| mug | 1.04 | 1.41 | 1.33 | 1.10 | 1.75 | 1.00 | 1.05 | 2.51 | 1.06 | 1.12 | 1.11 | 1.05 | 1.07 |
+| letterE | 1.39 | 2.84 | 2.59 | 1.65 | 3.33 | 1.84 | 1.42 | 7.77 | 2.17 | 1.56 | 1.57 | 1.41 | 1.41 |
+| twoblobs | 4.20 | 4.47 | 4.29 | 3.02 | 2.00 | 4.13 | 4.27 | 3.53 | 4.28 | 4.38 | 4.31 | 3.96 | 4.22 |
+| plate_hole | 1.10 | 2.08 | 1.91 | 1.24 | 1.31 | 1.00 | 1.03 | 4.42 | 1.09 | 1.16 | 1.27 | 1.10 | 1.11 |
+
+### Per-shape chamfer/floor
+| shape | base | B1_physics | B2_zero | B2b_meanz | B3_enc_fit0 | B3_enc_fit100 | B3_enc_fit300 | B3_mean_fit0 | B3_mean_fit100 | B3_mean_fit300 | B3_mean_fit600 | B4_centroid | B4_maxfield |
+|:--|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| bunny | 1.63 | 2.79 | 2.09 | 1.66 | 2.84 | 1.86 | 1.64 | 3.73 | 1.91 | 1.72 | 1.68 | 1.62 | 1.63 |
+| teapot | 1.50 | 2.14 | 1.77 | 1.48 | 3.40 | 1.53 | 1.52 | 3.38 | 1.50 | 1.50 | 1.50 | 1.50 | 1.50 |
+| starfish3d | 1.01 | 1.27 | 1.45 | 1.04 | 1.50 | 1.09 | 1.03 | 2.42 | 1.22 | 1.04 | 1.03 | 1.01 | 1.01 |
+| torus | 1.16 | 1.23 | 1.61 | 1.36 | 1.07 | 1.12 | 1.12 | 3.50 | 1.32 | 1.35 | 1.37 | 1.16 | 1.16 |
+| helix | 1.09 | 2.51 | 1.76 | 1.13 | 2.51 | 1.52 | 1.17 | 3.63 | 1.62 | 1.29 | 1.13 | 1.27 | 1.11 |
+| trefoil | 1.14 | 2.65 | 2.23 | 1.24 | 2.68 | 1.57 | 1.27 | 3.81 | 1.97 | 1.42 | 1.20 | 1.15 | 1.16 |
+| mug | 1.04 | 1.41 | 1.33 | 1.10 | 1.75 | 1.00 | 1.05 | 2.51 | 1.06 | 1.12 | 1.11 | 1.05 | 1.07 |
+| letterE | 1.39 | 2.84 | 2.59 | 1.65 | 3.33 | 1.84 | 1.42 | 7.77 | 2.17 | 1.56 | 1.57 | 1.41 | 1.41 |
+| twoblobs | 4.20 | 4.47 | 4.29 | 3.02 | 2.00 | 4.13 | 4.27 | 3.53 | 4.28 | 4.38 | 4.31 | 3.96 | 4.22 |
+| plate_hole | 1.10 | 2.08 | 1.91 | 1.24 | 1.31 | 1.00 | 1.03 | 4.42 | 1.09 | 1.16 | 1.27 | 1.10 | 1.11 |
+
+Per-shape seed std of chamfer/floor is ~0.005-0.03 for everything except twoblobs (base 0.13, B4 maxfield 0.13)
+and B1 physics (0.03-0.2, random division). Differences below ~0.03 per shape / ~0.02 on the mean are noise.
+n_cells is 256 (pool cap) for every config, so birth counts carry no information.
+
+### Verdicts
+- **Does the learned NCA matter? Yes, a lot.** Physics-only (chemotaxis + repulsion + wall + random division
+  at the same birth schedule) scores 2.34 vs 1.53 (+53%), regrow 2.86 vs 1.54 (it cannot heal). The loss is
+  concentrated on thin/curvy shapes: helix 1.09->2.51, trefoil 1.14->2.65, letterE 1.39->2.84,
+  plate_hole 1.10->2.08, bunny 1.63->2.79. The hand-coded part already gets blobs about right:
+  torus 1.23 (vs 1.16), starfish 1.27 (vs 1.01), twoblobs 4.47 (vs 4.20, so twoblobs is not an NCA failure). Caveat: the
+  physics baseline uses random bud directions; a smarter hand-coded division would close some of the gap.
+- **Does z matter to the NCA? Barely.** z=0 hurts (2.10 vs 1.53, out-of-distribution input), but the mean
+  training z is as good as the real z overall: 1.49 ± 0.09 vs 1.53 ± 0.02 (noise). Per shape it is worse on
+  letterE 1.65 vs 1.39, torus 1.36 vs 1.16, plate_hole 1.24 vs 1.10, trefoil 1.24 vs 1.14 (all several sigma),
+  and better on twoblobs 3.02 vs 4.20 (twoblobs seed std is 0.13, but 1.2 apart is ~9 sigma; one checkpoint,
+  treat as a lead not a result). So the NCA reads shape from the field stencil, not from z; z is mostly a
+  "typical value" input, with a small shape-specific benefit on thin shapes.
+- **Does the encoder matter after fitting? A little.** Mean-z field init: 1.62 vs 1.53 at 600 fit steps (+6%,
+  4 sigma of 0.01 seed noise; worse mostly on torus, letterE, plate_hole), 1.65 vs 1.55 at 300, 1.81 vs 1.66 at
+  100 steps, 3.87 vs 2.24 with no fit. The encoder is worth roughly 200-300 fit steps of head start.
+- **Fit length:** enc z: 0 steps 2.24, 100 1.66, 300 1.55, 600 1.53. The curve is flat by ~300 (+1.6%), so
+  the browser could halve the fit with a small loss. Note the un-fitted field wins on torus (1.07) and
+  twoblobs (2.00): a blurry field makes cells cover the space, which a chamfer-to-reference rewards even
+  though the field is wrong (outside 0.57 overall); watch for this in training changes.
+- **Does seeding matter? No.** Seeding at the input point nearest the centroid: 1.524 vs 1.528 (identical);
+  at the max-field point: 1.539 (+0.011, about 1 sigma, i.e. noise). helix is worse with the centroid
+  point (1.27 vs 1.09, the nearest point sits on the coil side). twoblobs does not improve (3.96 / 4.22 vs
+  4.20, std 0.13): a single seed in either blob cannot reach the other, so the cause is growth connectivity
+  (cells only bud 0.095 from a parent), not the seed position. The origin seed falls outside the
+  shape on twoblobs/torus/helix and is evidently handled fine by the NCA.
+
+### Recommendations for C1-C4 (docs/exp_v5_plan.md)
+- **C1 (train on fitted fields): yes, top priority.** The NCA is trained against PointCloudField but evaluated
+  on the fitted DNAField; the learned NCA is worth +53% and degrades sharply when the field is blurry (fit0/
+  fit100). Training on cached fitted fields (and mid-fit ones) removes the train/test mismatch.
+- **C2 seed-inside-shape: drop the seed half** (no effect measured). Cell death is still worth a try for
+  outside-fraction (letterE 0.41) but is unrelated to seeding; twoblobs needs something else (multi-seed,
+  longer bud distance, or disconnected shapes in training).
+- **C3 broader data (disconnected shapes, thin plates, surfaces):** yes; the headroom shapes are exactly the
+  ones outside the procedural families (twoblobs 4.2x, letterE 1.4x, volume vs surface 1.5-1.6x).
+- **C4 drop / meta-learn z: low-risk, modest value.** The NCA barely uses z, so z can be removed from the NCA
+  input (48 fewer inputs, smaller shader). Keep the encoder only as field-init (+6% quality, ~2x faster
+  fit); could meta-learn the field init instead. Do not expect a score gain from it.
