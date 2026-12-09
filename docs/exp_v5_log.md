@@ -358,3 +358,26 @@ remove the mug regression, worth one Colab run next). Control v5_C1ctrl exists (
 (b) K=128 field evals per step (shared by all cells: about as costly as 18 cells' stencils) plus a K x N density pass
 (a reduction over cells: separate compute pass writing K weights) and N x K read in the cell pass, plus a per-step PRNG for the
 points; cheap in total but needs a new WGSL pass and a cell-count-independent random source; also nondeterministic unless seeded.
+
+## W1. Browser port of fill_attract (web/), branch exp/v5-web-fill-attract
+
+**What changed:** the C6(b) `fill_attract` term now runs in the browser sim; lr_chemo is not ported.
+- scripts/export_web.py: flags --fill-attract/--fill-k/--fill-rho/--fill-sigma/--fill-gate override the checkpoint
+  config; fill_* keys are written to weights.json only when fill_attract > 0 (absent = off, json/bin byte-identical
+  to the shipped ones for v4_ptsG, checked with cmp/diff).
+- web/src/lib/sim.ts: new compute pass `fillPointsFn` (one thread per probe point: PCG hash of step*K+k -> uniform
+  point in [-1,1]^3, field occupancy via evalDnaProbe, density = sum of Gaussians (fill_sigma) over living cells,
+  weight = relu(occ - min(1, dens/rho))), run before the cell pass only when fill_attract > 0. The cell pass adds
+  fill_attract*(1 - fill_gate*own occupancy)/K * sum_k w_k*(pt-pos)/(|pt-pos|+1e-3) to the displacement, in the same
+  sum as repulsion/chemotaxis/wall (python adds it to step_disp identically). Constants all from the manifest.
+- web/src/lib/genome.ts exports pcg/u01 (existing RNG), dna.ts manifest type gets the optional fill_* keys.
+- Probe points are stored in budOut after the N bud entries: the step pass already binds the WebGPU max of 8 storage
+  buffers (a separate buffer failed validation in the headless run, which is how this was found).
+
+**Verify (no training):** `cd web && bun run build` and `bun run check` pass. Exported
+`export_web.py --ckpt runs/v4_ptsG/model.pt --fill-attract 1.5 --fill-k 128 --fill-rho 1.5 --out-dir <tmp>` (not web/public).
+Headless Chrome (WebGPU via Metal works) on the built page served with those weights and with the unchanged export:
+no WebGPU/WGSL warnings, both grow 1 -> 256 cells. Not checked: numerical equality with python (the PRNG differs by
+design, and there is no readback harness), nor shape quality in the browser; python numbers are C6's.
+**Verdict:** ported and loads/runs; behaviour with fill_attract absent is unchanged. Cost: one extra 128-thread pass
+(each does a 256-cell density loop and one field MLP) plus a 128-iteration loop per cell.

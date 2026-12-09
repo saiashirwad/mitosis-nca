@@ -12,6 +12,12 @@ export interface WeightsManifest {
   sigma_far: number;
   repel_r: number;
   chemotaxis?: number;
+  /** Opt-in fill_attract physics term (absent or 0 = off). See MitosisNCA.fill_attract. */
+  fill_attract?: number;
+  fill_k?: number;
+  fill_rho?: number;
+  fill_sigma?: number;
+  fill_gate?: number;
   total_floats: number;
   offsets: Record<string, number>;
 }

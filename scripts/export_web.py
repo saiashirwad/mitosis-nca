@@ -19,12 +19,26 @@ class ExportConfig:
     """Path to saved 3D checkpoint."""
     out_dir: Path = ROOT_DIR / "web/public"
     """Output folder for weights.bin and weights.json."""
+    fill_attract: float | None = None
+    """Override the checkpoint's fill_attract (pull toward under-filled tissue; None = as saved)."""
+    fill_k: int | None = None
+    """Override fill_k (random probe points per step)."""
+    fill_rho: float | None = None
+    """Override fill_rho (cell density counted as filled)."""
+    fill_sigma: float | None = None
+    """Override fill_sigma (density kernel width)."""
+    fill_gate: float | None = None
+    """Override fill_gate (1 = scale the pull by 1 - own field occupancy)."""
 
 
 def main() -> None:
     cfg = tyro.cli(ExportConfig)
     raw = torch.load(cfg.ckpt, map_location="cpu", weights_only=False)
-    meta = raw["config"]
+    meta = dict(raw["config"])
+    for key in ("fill_attract", "fill_k", "fill_rho", "fill_sigma", "fill_gate"):
+        val = getattr(cfg, key)
+        if val is not None:
+            meta[key] = val
 
     chunks: list[np.ndarray] = []
     offsets: dict[str, int] = {}
@@ -59,6 +73,13 @@ def main() -> None:
         "total_floats": cursor,
         "offsets": offsets,
     }
+    # Opt-in fill_attract physics: only written when on, so older manifests stay valid.
+    if float(meta.get("fill_attract", 0.0)) > 0.0:
+        manifest["fill_attract"] = float(meta["fill_attract"])
+        manifest["fill_k"] = int(meta.get("fill_k", 32))
+        manifest["fill_rho"] = float(meta.get("fill_rho", 3.0))
+        manifest["fill_sigma"] = float(meta.get("fill_sigma", 0.12))
+        manifest["fill_gate"] = float(meta.get("fill_gate", 0.0))
     json_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Exported {cursor:,} floats ({bin_path.stat().st_size:,} bytes) -> {bin_path}")
 

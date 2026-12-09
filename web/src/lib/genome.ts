@@ -91,7 +91,7 @@ const siluGrad = tgpu.fn([d.f32], d.f32)((z) => {
   return s * (1.0 + z * (1.0 - s));
 });
 
-const pcg = tgpu.fn([d.u32], d.u32)((v) => {
+export const pcg = tgpu.fn([d.u32], d.u32)((v) => {
   'use gpu';
   const state = v * d.u32(747796405) + d.u32(2891336453);
   const word = ((state >>> ((state >>> d.u32(28)) + d.u32(4))) ^ state) * d.u32(277803737);
@@ -99,7 +99,7 @@ const pcg = tgpu.fn([d.u32], d.u32)((v) => {
 });
 
 /** Uniform float in [0, 1) from a key. */
-const u01 = tgpu.fn([d.u32], d.f32)((key) => {
+export const u01 = tgpu.fn([d.u32], d.f32)((key) => {
   'use gpu';
   return d.f32(pcg(key) >>> d.u32(8)) * 5.9604645e-8; // 24 bits / 2^24
 });
