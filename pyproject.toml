@@ -1,0 +1,38 @@
+[project]
+name = "mitosis-nca"
+version = "0.1.0"
+description = "DNA-conditioned True Mitosis Neural Cellular Automata with in-browser TypeGPU evolution"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "numpy",
+    "matplotlib",
+    "trackio",
+    "tyro",
+]
+
+[dependency-groups]
+dev = [
+    "basedpyright",
+    "ruff",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.basedpyright]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+include = ["src", "scripts"]
+extraPaths = ["src", "scripts"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mitosis_nca"]

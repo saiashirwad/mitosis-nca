@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+import tyro
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+@dataclass
+class ExportConfig:
+    """Export trained 3D (ShapeEncoder, DNAField, MitosisNCA) checkpoint to float32 binary."""
+
+    ckpt: Path = ROOT_DIR / "runs/mitosis_3d_v1/model.pt"
+    """Path to saved 3D checkpoint."""
+    out_dir: Path = ROOT_DIR / "web/public"
+    """Output folder for weights.bin and weights.json."""
+
+
+def main() -> None:
+    cfg = tyro.cli(ExportConfig)
+    raw = torch.load(cfg.ckpt, map_location="cpu", weights_only=False)
+    meta = raw["config"]
+
+    chunks: list[np.ndarray] = []
+    offsets: dict[str, int] = {}
+    cursor = 0
+
+    for section in ("encoder", "dna_field", "nca"):
+        sd: dict[str, torch.Tensor] = raw[section]
+        for key, tensor in sd.items():
+            full_key = f"{section}.{key}"
+            arr = tensor.detach().cpu().float().contiguous().numpy().reshape(-1)
+            offsets[full_key] = cursor
+            chunks.append(arr)
+            cursor += int(arr.size)
+
+    packed = np.concatenate(chunks).astype("<f4")
+    cfg.out_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = cfg.out_dir / "weights.bin"
+    json_path = cfg.out_dir / "weights.json"
+    packed.tofile(bin_path)
+
+    manifest = {
+        "dim": 3,
+        "max_cells": int(meta.get("max_cells", 256)),
+        "dna_dim": int(meta.get("dna_dim", 48)),
+        "channels": int(meta.get("channels", 16)),
+        "hidden": int(meta.get("hidden", 128)),
+        "dna_hidden": int(meta.get("dna_hidden", 64)),
+        "sigma_near": 0.22,
+        "sigma_far": 0.52,
+        "repel_r": 0.14,
+        "total_floats": cursor,
+        "offsets": offsets,
+    }
+    json_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Exported {cursor:,} floats ({bin_path.stat().st_size:,} bytes) -> {bin_path}")
+
+
+if __name__ == "__main__":
+    main()
