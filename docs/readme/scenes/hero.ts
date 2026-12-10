@@ -1,17 +1,17 @@
-import { circle, count, group, line, numeral, scene, shape, shown, span, text, track } from "svjeez";
+import { alpha, circle, count, group, line, mix, numeral, run, scene, shape, shown, span, text, track } from "svjeez";
 import type { Vec } from "svjeez";
-import { depthFill, sans, theme, view } from "./lib.ts";
+import { sans, theme, view } from "./lib.ts";
 import type { Rollout } from "./lib.ts";
 import bunny from "../data/bunny.json";
 import helix from "../data/helix.json";
 import trefoil from "../data/trefoil.json";
 
 const W = 720;
-const H = 328;
+const H = 298;
 const DURATION = 11;
 const LEVELS = 5;
-const PANEL_Y = 122;
-const SCALE = 118;
+const PANEL_Y = 114;
+const SCALE = 128;
 
 // Seconds. Cells divide for 24 steps (0.11 s each), then settle; a slab is cut at T_CUT.
 const T_CUT = 5.7;
@@ -41,8 +41,8 @@ const strictly = <T,>(keys: Keys<T>): Keys<T> => {
   return out;
 };
 
-const panel = (data: Rollout, cx: number, yaw: number) => {
-  const project = view(yaw, 0.25, SCALE);
+const panel = (data: Rollout, cx: number, yaw: number, pitch: number) => {
+  const project = view(yaw, pitch, SCALE);
   const cutStep = data.keyStates[data.cutFrame] ?? 0;
   const last = data.keyStates.length - 1;
   const frameTime = (f: number): number => {
@@ -58,9 +58,12 @@ const panel = (data: Rollout, cx: number, yaw: number) => {
     return [px(s.x), px(s.y)];
   };
 
+  const depths = data.cells.map((c) => project(c.xyz[c.xyz.length - 1]!).depth);
+  const [dMin, dMax] = [Math.min(...depths), Math.max(...depths)];
+
   const cells = data.cells.map((c) => {
     const final = project(c.xyz[c.xyz.length - 1]!);
-    const level = Math.round(((final.depth + 0.55) / 1.1) * (LEVELS - 1));
+    const level = Math.round(((final.depth - dMin) / (dMax - dMin)) * (LEVELS - 1));
     const sliced = c.d === data.cutFrame;
     const born = frameTime(c.b);
     const pos: Keys<Vec> = [];
@@ -107,34 +110,47 @@ const panel = (data: Rollout, cx: number, yaw: number) => {
     ]).sort((a, b) => a[0] - b[0]),
   );
 
+  const ghost = data.points.flatMap((p) => {
+    const at0 = at(p);
+
+    return [
+      shape({ geometry: circle(0.095 * SCALE * 1.2), at: at0, fill: alpha(theme.tissue, 0.022) }),
+      shape({ geometry: circle(0.095 * SCALE * 0.7), at: at0, fill: alpha(theme.tissue, 0.032) }),
+    ];
+  });
+
   return { counter, node: group({ at: [cx, PANEL_Y] }, [
+    ...ghost,
     ...cells
       .sort((a, b) => a.depth - b.depth)
       .map((c) =>
         shape({
-          geometry: circle(3 + c.level * 0.4),
+          geometry: circle(2 + c.level * 0.6),
           at: track<Vec>(c.pos),
           scale: track(c.size),
-          fill: depthFill(c.level, LEVELS),
+          fill: mix(theme.background, theme.cell, 0.22 + (0.78 * c.level) / (LEVELS - 1)),
         }),
       ),
     shape({
-      geometry: line([cutX, -92], [cutX, 100]),
+      geometry: line([cutX, -100], [cutX, 100]),
       stroke: { paint: theme.accent, width: 1.2, dash: [3, 4], cap: "round" },
       opacity: shown(span(T_CUT - 0.3, 1)),
     }),
-    text({ at: [0, 150], size: 14, weight: 600, fill: theme.text, anchor: "center" }, data.name),
+    text({ at: [0, 134], size: 14, weight: 600, fill: theme.text, anchor: "center" }, data.name),
   ]) };
 };
 
-const caption = (words: string, when: ReturnType<typeof span>) =>
-  text({ at: [W / 2, 312], size: 12, fill: theme.muted, anchor: "center", opacity: shown(when) }, words);
-
 const panels = [
-  panel(bunny as unknown as Rollout, 120, 0.85),
-  panel(helix as unknown as Rollout, 360, 0.5),
-  panel(trefoil as unknown as Rollout, 600, 0.5),
+  panel(bunny as unknown as Rollout, 120, 0.85, 0.25),
+  panel(helix as unknown as Rollout, 360, 0, 0.02),
+  panel(trefoil as unknown as Rollout, 600, 0, 0.12),
 ];
+
+const caption = (words: string, when: ReturnType<typeof span>) =>
+  text({ at: [W / 2, 286], size: 12.5, fill: theme.muted, anchor: "center", opacity: shown(when) }, [
+    run({ fill: theme.text, weight: 600 }, count(panels[0]!.counter, { format: numeral({ decimals: 0 }), rate: 12 })),
+    " cells  ·  " + words,
+  ]);
 
 export default scene(
   {
@@ -149,12 +165,9 @@ export default scene(
   (canvas) => [
     shape({ geometry: canvas.rect, fill: theme.background }),
     ...panels.map((p) => p.node),
-    text({ at: [W / 2, 290], size: 12, fill: theme.text, anchor: "center" }, [
-      count(panels[0]!.counter, { format: numeral({ decimals: 0 }), rate: 12 }),
-      " cells",
-    ]),
-    caption("one cell divides into 256", span(0.2, 4.9)),
-    caption("cut a slab off", span(5.2, 1.3)),
+    shape({ geometry: line([W / 2 - 150, 264], [W / 2 + 150, 264]), stroke: { paint: theme.line, width: 1 }, opacity: 0.4 }),
+    caption("growing from one cell", span(0.2, 4.9)),
+    caption("a slab is cut off", span(5.2, 1.3)),
     caption("the same rule regrows it", span(6.5, 3.6)),
   ],
 );
