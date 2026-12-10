@@ -853,7 +853,7 @@ export async function createMitosisSim3D(
   let cur = 0;
   let step = 0;
   let aliveCount = 1;
-  let showGhost = true;
+  let showGhost = false;
   let pendingSteps = 0;
   let tuning = false;
   let dnaGen = 0;

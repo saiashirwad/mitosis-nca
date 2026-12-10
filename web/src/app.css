@@ -12,9 +12,8 @@
   --line: rgba(255, 255, 255, 0.1);
   --line2: rgba(255, 255, 255, 0.24);
 
-  --serif: "New York", "Iowan Old Style", ui-serif, Georgia, serif;
-  --sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", system-ui, sans-serif;
-  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+  --sans: "Geist", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
   --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 
@@ -56,8 +55,8 @@ button {
   display: flex;
   align-items: center;
   gap: 8px;
-  font: 600 10px/1 var(--serif);
-  letter-spacing: 0.2em;
+  font: 500 10px/1 var(--mono);
+  letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--faint);
 }

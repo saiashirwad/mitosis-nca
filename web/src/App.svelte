@@ -22,8 +22,8 @@
   let playing = $state(true);
   let speed = $state(12);
   let tool = $state<Tool>('orbit');
-  let showGhost = $state(true);
-  let activeShape = $state<ShapeId | 'custom'>('starfish');
+  let showGhost = $state(false);
+  let activeShape = $state<ShapeId | 'custom'>('helix');
   let dropActive = $state(false);
   let pointerMode = $state<'none' | 'orbit' | 'chop'>('none');
   let brushPos = $state<[number, number] | null>(null);
@@ -32,7 +32,7 @@
   const BRUSH_R = 46;
 
   let telemetry = $state<MitosisTelemetry>({
-    label: 'Starfish',
+    label: 'Helix',
     step: 0,
     aliveCount: 1,
     dnaGen: 0,
@@ -163,7 +163,7 @@
 
   onMount(() => {
     let disposed = false;
-    createMitosisSim3D(canvas, (t) => (telemetry = t), makeStarfish3D())
+    createMitosisSim3D(canvas, (t) => (telemetry = t), makeHelix3D())
       .then((instance) => {
         if (disposed) {
           instance.destroy();
@@ -232,22 +232,6 @@
     <span><i>Specimen</i><b>{telemetry.label}</b></span>
     <span><i>Cells</i><b>{telemetry.aliveCount}</b>/256</span>
     <span><i>Step</i><b>{telemetry.step}</b></span>
-    {#if telemetry.fieldMode !== 'points'}
-      <span>
-        <i>Genome tune</i>
-        <b class:live={telemetry.tuning}>
-          {telemetry.tuning
-            ? `Step ${telemetry.dnaGen}/${telemetry.dnaTotalGens}`
-            : `Locked (${telemetry.dnaLoss.toFixed(3)})`}
-        </b>
-      </span>
-    {/if}
-  </div>
-
-  <div class="dna-strip">
-    {#each telemetry.dnaPreview as v}
-      <i style="height:{Math.max(2, Math.round(Math.abs(v) * 18))}px;opacity:{0.35 + Math.abs(v) * 0.65}"></i>
-    {/each}
   </div>
 </header>
 
@@ -278,9 +262,6 @@
     </div>
     <div class="row">
       <button onclick={() => sim?.growFromOneSeed()}>1-Cell Regrow</button>
-      {#if telemetry.fieldMode !== 'points'}
-        <button onclick={() => void sim?.refineDnaMore(200)}>+200 Fine-tune Steps</button>
-      {/if}
     </div>
   </div>
 
@@ -374,45 +355,28 @@
   }
 
   .masthead h1 {
-    font: 500 15px/1.3 var(--serif);
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
+    font: 600 17px/1.2 var(--sans);
+    letter-spacing: -0.025em;
   }
 
   .readout {
-    margin-top: 14px;
+    margin-top: 12px;
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 14px;
-    font: 10.5px/1 var(--mono);
+    gap: 8px 16px;
+    font: 11px/1 var(--mono);
     color: var(--faint);
   }
   .readout span { display: flex; align-items: baseline; gap: 6px; }
   .readout i {
     font-style: normal;
-    font-family: var(--serif);
-    font-weight: 600;
+    font-family: var(--mono);
+    font-weight: 500;
     font-size: 9.5px;
-    letter-spacing: 0.14em;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
   }
   .readout b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
-  .readout b.live { color: #34d399; }
-
-  .dna-strip {
-    margin-top: 10px;
-    display: flex;
-    align-items: flex-end;
-    gap: 2px;
-    height: 20px;
-    width: 192px;
-  }
-  .dna-strip i {
-    flex: 1;
-    background: linear-gradient(to top, #22d3ee, #facc15);
-    display: block;
-    transition: height 0.1s ease;
-  }
 
   .deck {
     top: 22px;
@@ -505,8 +469,8 @@
     place-items: center;
     background: rgba(5, 5, 6, 0.86);
     border: 1px dashed var(--line2);
-    font: 500 14px/1 var(--serif);
-    letter-spacing: 0.12em;
+    font: 500 13px/1 var(--mono);
+    letter-spacing: 0.08em;
     text-transform: uppercase;
     pointer-events: none;
   }

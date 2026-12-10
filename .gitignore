@@ -8,3 +8,4 @@ runs/
 web/node_modules/
 docs/readme/node_modules/
 web/dist/
+.alchemy/
