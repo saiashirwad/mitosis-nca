@@ -134,7 +134,7 @@ export function makeStarfish3D(): TargetShape3D {
       const lim = 0.42 + 0.38 * Math.cos(5 * a - Math.PI / 2);
       return r < lim && Math.abs(z) < 0.22 * Math.max(0.35, 1 - 0.45 * r);
     },
-    '3D Starfish',
+    'Starfish',
     11,
   );
 }
@@ -142,7 +142,7 @@ export function makeStarfish3D(): TargetShape3D {
 export function makeTorus3D(): TargetShape3D {
   return sampleProcedural(
     (x, y, z) => Math.hypot(Math.hypot(x, y) - 0.56, z) < 0.22,
-    '3D Torus',
+    'Torus',
     22,
   );
 }
@@ -158,7 +158,7 @@ export function makeCreature3D(): TargetShape3D {
       const fin = x < -0.35 && x > -0.82 && y > 0 && y < 0.42 && Math.abs(z) < 0.11;
       return body || head || legs1 || legs2 || fin;
     },
-    '3D Creature',
+    'Creature',
     33,
   );
 }
@@ -181,7 +181,7 @@ export function makeHelix3D(): TargetShape3D {
       }
       return false;
     },
-    '3D Helix (unseen)',
+    'Helix',
     41,
   );
 }

@@ -32,7 +32,7 @@
   const BRUSH_R = 46;
 
   let telemetry = $state<MitosisTelemetry>({
-    label: '3D Starfish',
+    label: 'Starfish',
     step: 0,
     aliveCount: 1,
     dnaGen: 0,
@@ -226,29 +226,25 @@
 {/if}
 
 <header class="masthead">
-  <h1>Mitosis NCA · 3D</h1>
-  <p>
-    1 seed cell divides into 256 in empty 3D space. Drop any <b>.glb / .obj / .ply</b> and it
-    grows into that shape, live in TypeGPU · <b>Shift + drag</b> to amputate limbs.
-  </p>
+  <h1>Mitosis NCA</h1>
 
   <div class="readout">
     <span><i>Specimen</i><b>{telemetry.label}</b></span>
     <span><i>Cells</i><b>{telemetry.aliveCount}</b>/256</span>
     <span><i>Step</i><b>{telemetry.step}</b></span>
-    <span>
-      <i>{telemetry.fieldMode === 'points' ? 'Field' : 'Genome tune'}</i>
-      <b class:live={telemetry.tuning}>
-        {telemetry.fieldMode === 'points'
-          ? 'Point cloud'
-          : telemetry.tuning
+    {#if telemetry.fieldMode !== 'points'}
+      <span>
+        <i>Genome tune</i>
+        <b class:live={telemetry.tuning}>
+          {telemetry.tuning
             ? `Step ${telemetry.dnaGen}/${telemetry.dnaTotalGens}`
             : `Locked (${telemetry.dnaLoss.toFixed(3)})`}
-      </b>
-    </span>
+        </b>
+      </span>
+    {/if}
   </div>
 
-  <div class="dna-strip" title="Live 48-float DNA genome fine-tuned in TypeGPU">
+  <div class="dna-strip">
     {#each telemetry.dnaPreview as v}
       <i style="height:{Math.max(2, Math.round(Math.abs(v) * 18))}px;opacity:{0.35 + Math.abs(v) * 0.65}"></i>
     {/each}
@@ -257,7 +253,7 @@
 
 <aside class="deck">
   <div class="section">
-    <div class="ov">Target 3D Form</div>
+    <div class="ov">Target Form</div>
     <div class="row">
       <button class:active={activeShape === 'starfish'} onclick={() => selectShape('starfish')}>Starfish</button>
       <button class:active={activeShape === 'bunny'} onclick={() => selectShape('bunny')}>Bunny</button>
@@ -269,7 +265,7 @@
       <button class:active={activeShape === 'helix'} onclick={() => selectShape('helix')}>Helix</button>
     </div>
     <button class="import-btn" onclick={() => fileInput.click()}>
-      + Drop / Import .glb · .obj · .ply
+      + Import .glb · .obj · .ply
     </button>
   </div>
 
@@ -321,14 +317,14 @@
   <div class="ov">Morphogenesis</div>
   <div class="items">
     <span><i class="dot mature"></i>Mature Cell</span>
-    <span><i class="dot bud"></i>Dividing / Budding</span>
+    <span><i class="dot bud"></i>Dividing</span>
     <span><i class="dot ghost"></i>Target Silhouette</span>
   </div>
-  <div class="keys">Drag orbit · Shift+drag amputate · r 1-cell grow · g ghost · Space play</div>
+  <div class="keys">Shift+drag amputate · r regrow · g ghost · Space play</div>
 </footer>
 
 {#if dropActive}
-  <div class="drop-zone">Drop .glb, .obj, or .ply to grow it in 3D (TypeGPU)</div>
+  <div class="drop-zone">Drop .glb, .obj, or .ply</div>
 {/if}
 
 {#if error}
@@ -381,19 +377,6 @@
     font: 500 15px/1.3 var(--serif);
     letter-spacing: 0.14em;
     text-transform: uppercase;
-  }
-
-  .masthead p {
-    margin-top: 4px;
-    font: italic 12.5px/1.5 var(--serif);
-    color: var(--dim);
-  }
-
-  .masthead p b {
-    font-style: normal;
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--ink);
   }
 
   .readout {
