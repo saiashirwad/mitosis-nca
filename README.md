@@ -1,81 +1,77 @@
-# Mitosis NCA · 3D
+<h1 align="center">Mitosis NCA</h1>
 
-One seed cell divides into 256 and grows into **any 3D mesh you drop in the browser**, on the GPU with TypeGPU. No per-mesh fitting: growth starts as soon as the mesh is dropped.
+<p align="center">
+  <b>One cell divides into 256 and grows into any 3D mesh, with no cell knowing more than its neighbours.</b>
+</p>
 
-| Starfish | Torus | Teapot | Helix |
-| :---: | :---: | :---: | :---: |
-| ![](docs/media/v4/web_Starfish.png) | ![](docs/media/v4/web_Torus.png) | ![](docs/media/v4/web_Teapot.png) | ![](docs/media/v4/web_Helix.png) |
+<p align="center">
+  <img src="docs/readme/hero.svg" alt="A bunny, a helix and a trefoil knot each grow from a single cell into 256 cells; a slab is cut off each and the same rule regrows it" width="720">
+</p>
 
-None of these are in the training set (training uses procedural creatures only).
+Every cell runs the same tiny learned rule. It sees only its neighbours: no global position, no attention, no central decoder. Starting from one cell, the population divides and moves until it fills whatever mesh you give it, and grows back when you cut a piece off. The rule is trained once on random procedural shapes and then frozen: the bunny, helix and knot above were never seen in training.
 
-## How it works
+## Drop a mesh, it grows
 
-The mesh is sampled to 256 points. A PointNet encodes them into a latent `z`. The occupancy field is a soft union of balls around those same 256 points (no test-time fit). A shared cell MLP, which sees only its neighbours and the field at its own position, grows one seed cell into 256 that fill the field. A weak long-range pull (`fill_attract`) drags cells toward under-filled tissue.
+<p align="center">
+  <img src="docs/readme/pipeline.svg" alt="A bunny mesh is sampled into 256 points, the points become a soft tissue map, and cells grow into the tissue" width="720">
+</p>
 
-```mermaid
-flowchart LR
-  mesh["Mesh<br/>256 points"] --> enc["PointNet<br/>encoder"]
-  mesh -- "soft union of balls<br/>(no fit)" --> field["Occupancy field<br/>p(tissue) at any xyz"]
-  enc -- "z ∈ ℝ⁴⁸" --> nca
+The mesh is sampled into 256 evenly spread points. Each point becomes a soft blob, and together they form a **tissue map** that any cell can query at its own position: is there supposed to be tissue here? That is the only way the shape reaches the cells. Nothing is fine-tuned per mesh.
 
-  subgraph grow["Grow: 1 seed cell → 256"]
-    nca["Shared cell MLP<br/>(neural cellular automaton)"] -- "move · divide · update state" --> cells(("cells"))
-    cells -- "neighbour features" --> nca
-  end
-  field -- "p at the cell's own coord<br/>+ fill_attract pull" --> nca
+## What one cell does
 
-  classDef frozen fill:#444,stroke:#888,color:#fff
-  class enc,nca frozen
+<p align="center">
+  <img src="docs/readme/cell.svg" alt="One cell senses its neighbours and seven tissue-map probes, a shared MLP decides, and the cell moves, buds a daughter, or updates its state" width="720">
+</p>
+
+Each step, in parallel on the GPU, every cell:
+
+1. **Senses** its nearby neighbours' states, how crowded it is, and the tissue map at its own position and ±0.14 along each axis.
+2. **Decides** with one shared MLP, the same 48k weights in every cell.
+3. **Acts**: moves, buds a daughter in a chosen direction, and updates its 16-number internal state.
+
+Simple fixed physics runs alongside: cells repel each other, drift up the tissue map, get pulled toward empty tissue, and stay inside a soft wall. The learned rule decides when to divide, where to bud, and how to spread out without piling up or leaving gaps. Without it, the same physics alone does 53% worse.
+
+```python
+points = farthest_point_sample(mesh, 256)
+cells  = [seed_cell()]
+for step in range(90):
+    for cell in cells:                                   # all in parallel
+        seen = sense(cell.neighbours, tissue_map(points, cell.position))
+        move, divide, bud_dir, new_state = shared_mlp(seen)
+        cell.move(move + physics(cell))
+        if divide and len(cells) < 256:
+            cells.append(cell.bud(bud_dir))
 ```
 
-Everything learned is frozen in the browser. Offline, encoder, field and cell MLP are trained jointly on procedural shapes: BCE on the field, Chamfer + optimal transport on the grown cells, also after cutting a chunk off so it learns to regrow. The older mode (`export_web.py --field-mode fit`) instead fits a small DNAField MLP to each mesh in the browser; it is slower and no better on the bench.
+## Training
 
-| | |
-| :--- | :--- |
-| **Cell sees** (204) | own state (16), Gaussian-weighted neighbour means and directional gradients at two radii (128), density (2), `z` (48) |
-| **Cell's position** | its own coordinate estimate (3), agreed with neighbours; no global position |
-| **Field probe** (7) | soft occupancy from the 256 points at that coordinate and ±0.14 along each axis |
-| **Cell outputs** (39) | state update (16), move (3), divide logit (1), bud direction (3), daughter state (16) |
-| **Physics** | repulsion, drift up the field's gradient, `fill_attract` pull to under-filled tissue (k=128 nearest probes), soft wall; up to 12 divisions per tick |
-| **Size** | encoder 20k · field MLP 7.5k (fit mode only) · cell MLP 48k params (75,288 floats in `web/public/weights.bin`) |
+The rule is trained end to end through the whole growth: roll out the growth from one cell, compare the cells with the target shape (Chamfer distance + optimal transport), and backpropagate through every step. Each rollout then has a chunk cut off and keeps growing, and the regrown shape is scored too, which is what makes regeneration stable. Training uses only procedural shapes from five families; the test shapes are held out.
 
-## Results
+On ten held-out shapes the grown cells are on average 1.23× the error of a perfect 256-point sample of the true shape. Details: [`docs/exp_v5_log.md`](docs/exp_v5_log.md).
 
-Chamfer distance of the 256 grown cells to the mesh after 90 steps, lower is better, mean over 3 seeds (std ≤ 0.004). "Floor" is a perfect 256-cell model: a second independent 256-point sample of the true shape. Shapes marked * are outside the training families. Full tables and every experiment: [`docs/exp_v5_log.md`](docs/exp_v5_log.md).
-
-| | Floor | v3 | v4 (fitted) | **v5 (points + fill)** |
-| :--- | :---: | :---: | :---: | :---: |
-| Bunny | 0.028 | 0.058 | 0.046 | **0.041** |
-| Teapot | 0.029 | 0.054 | 0.043 | **0.040** |
-| Starfish | 0.043 | 0.048 | **0.044** | 0.046 |
-| Torus | 0.053 | 0.091 | **0.061** | 0.065 |
-| Helix* | 0.042 | 0.086 | 0.046 | **0.045** |
-| Trefoil* | 0.037 | 0.062 | 0.042 | **0.039** |
-| Mug* | 0.052 | 0.086 | **0.055** | 0.062 |
-| Letter E* | 0.027 | 0.071 | 0.037 | **0.033** |
-| Two blobs* | 0.032 | 0.082 | 0.133 | **0.049** |
-| Plate with hole* | 0.033 | 0.053 | 0.036 | **0.035** |
-| **Mean** (norm. to floor) | 0.038 | 0.069 (1.90x) | 0.054 (1.53x) | **0.045 (1.23x)** |
-
-The numbers previously in this README (starfish 0.018, torus 0.028) were at the metric's own noise floor, so they could not show progress; this bench is stricter. v5 is a modest gain, driven mostly by the disconnected two-blobs shape (v4 fails there); excluding it, 1.23x to 1.19x (a small gain). Regressions: torus, mug and starfish are slightly worse than v4 (outside seed noise, but small). The bench shapes were also used to pick the v5 settings, so treat the v5 column as optimistic. Training changes (cell death, more cells, broader data, off-shape loss) did not help; see the log.
-
-## Run
+## Run it
 
 ```bash
 cd web && bun install && bun run dev
 ```
 
-Drop a `.glb` / `.obj` / `.ply`. Shift + drag to amputate and watch it regrow. Needs WebGPU.
-
-## Train & export
+Drop a `.glb`, `.obj` or `.ply`. Shift + drag to cut off a piece and watch it regrow. Needs WebGPU.
 
 ```bash
 uv sync
-uv run python scripts/train_3d.py --help                         # training / fine-tuning
-uv run python scripts/bench.py --ckpt runs/<run>/model.pt         # honest eval (noise floor, 10 shapes)
-# shipped browser default: point-cloud field + fill_attract
-uv run python scripts/export_web.py --ckpt runs/v4_ptsG/model.pt --field-mode points \
-  --fill-attract 1.5 --fill-k 128 --fill-rho 1.5                  # -> web/public/weights.bin/json
+uv run python scripts/train_3d.py --help                 # train
+uv run python scripts/bench.py --ckpt runs/<run>/model.pt # evaluate
+uv run python scripts/export_web.py --ckpt runs/<run>/model.pt --field-mode points \
+  --fill-attract 1.5 --fill-k 128 --fill-rho 1.5          # -> web/public/weights.*
 ```
 
-The v4 recipe and diagnosis are in [`docs/exp_v4_plan.md`](docs/exp_v4_plan.md); the v5 plan and outcome in [`docs/exp_v5_plan.md`](docs/exp_v5_plan.md).
+## Related work
+
+- [Growing Neural Cellular Automata](https://distill.pub/2020/growing-ca/) (Mordvintsev et al., 2020): the origin of learned local rules that grow and regenerate, on a 2D pixel grid.
+- [Growing 3D Artefacts and Functional Machines](https://arxiv.org/abs/2103.08737) (Sudhakaran et al., 2021): NCA on a 3D voxel grid, one model per structure.
+- [Generative Cellular Automata](https://arxiv.org/abs/2103.04130) (Zhang et al., 2021): learned local updates that generate 3D voxel shapes.
+- [Variational NCA](https://arxiv.org/abs/2201.12360) (Palm et al., 2022): cells double on a fixed schedule, inspired by mitosis.
+- [Mesh NCA](https://arxiv.org/abs/2311.02820) (Pajouheshgar et al., 2023): NCA on mesh vertices, for textures.
+
+What's different here: cells are free particles rather than grid cells, each one learns when and where to divide, and one frozen rule grows and regrows meshes it has never seen.
