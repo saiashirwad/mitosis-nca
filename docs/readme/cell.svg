@@ -1,0 +1,293 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 336" width="720" height="336" role="img" aria-labelledby="t d" font-family="'Geist'" font-weight="400">
+  <title id="t">What one cell sees and does</title>
+  <desc id="d">A cell senses its neighbours and seven tissue-map probes, feeds them to one MLP whose weights every cell shares, and acts: it moves, divides to bud a daughter, and updates its state.</desc>
+  <style><![CDATA[
+svg{--background:#0D1117;--surface:#151B23;--border:#30363D;--line:#6E7681;--muted:#9198A1;--text:#E6EDF3;--cell:#58A6FF;--tissue:#3FB950;--accent:#FF7B72;--focus:#A371F7;--tissue-94_5-c00000000:color-mix(in srgb,var(--tissue) 5.5%,#00000000);--cell-50-c00000000:color-mix(in srgb,var(--cell) 50%,#00000000);--focus-30_000000000000004-c00000000:color-mix(in srgb,var(--focus) 70%,#00000000);--focus-44_99999999999999-c00000000:color-mix(in srgb,var(--focus) 55%,#00000000);--text-55_00000000000001-c00000000:color-mix(in srgb,var(--text) 45%,#00000000);--tissue-3_003109956183092-c00000000:color-mix(in srgb,var(--tissue) 96.997%,#00000000);--tissue-0_09607760469514393-c00000000:color-mix(in srgb,var(--tissue) 99.904%,#00000000);--tissue-12_643187758120721-c00000000:color-mix(in srgb,var(--tissue) 87.357%,#00000000);--tissue-7_857526616707511-c00000000:color-mix(in srgb,var(--tissue) 92.142%,#00000000);--tissue-9_619501084331429-c00000000:color-mix(in srgb,var(--tissue) 90.38%,#00000000);--tissue-9_573075321327806-c00000000:color-mix(in srgb,var(--tissue) 90.427%,#00000000);--tissue-1_1057736445335364-c00000000:color-mix(in srgb,var(--tissue) 98.894%,#00000000);--focus-25-background:color-mix(in srgb,var(--focus) 75%,var(--background));--focus-92-c00000000:color-mix(in srgb,var(--focus) 8%,#00000000);--focus-90-c00000000:color-mix(in srgb,var(--focus) 10%,#00000000)}
+@media (prefers-color-scheme:light){svg{--background:#FFFFFF;--surface:#F6F8FA;--border:#D0D7DE;--line:#8C959F;--muted:#59636E;--text:#1F2328;--cell:#0969DA;--tissue:#2DA44E;--accent:#D1242F;--focus:#8250DF}}
+
+@font-face{font-family:'Geist';src:url(data:font/ttf;base64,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) format('truetype');font-weight:400;font-style:normal}
+@font-face{font-family:'Geist';src:url(data:font/ttf;base64,AAEAAAANAIAAAwBQT1MvMj1OcAQAAADcAAAAYGNtYXABowJSAAABPAAAAGxnYXNwAAAAEAAAAagAAAAIZ2x5Zs7New4AAAGwAAAHIGhlYWQzD4ffAAAI0AAAADZoaGVhDEoJZgAACQgAAAAkaG10eDS0BSgAAAksAAAAZGtlcm4BIgF7AAAJkAAAALRsb2NhFtkYywAACkQAAAA0bWF4cAAzANgAAAp4AAAAIG5hbWUA7AU7AAAKmAAAABxwb3N0/58AMgAACrQAAAAgcHJlcGgGjIUAAArUAAAABwAEAmsCWAAFAAACigJYAAAASwKKAlgAAAFeADIBQAAAAAAAAAAAAAAAAKEAAv9QAeR7AAAAAAAAAABWUkNMAMAAIPsCA+3+2QAABEABBiAAAJcAAAAAAhYCxgAAACAACgAAAAEAAwABAAAADAAEAGAAAAAUABAAAwAEACAAMwBNAFAAYQBlAGkAcAB2//8AAAAgADEATABQAGEAYwBoAG0Acv///+H/0f+5/7f/p/+m/6T/of+gAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAH//wAPAAQAKAAAAjUCxgADAAcACwAPAAAzESERJSERIRMnARcDATcBKAIN/hQBy/41CBUB0BUV/jAVAdACxv06JAJ+/W8dAocd/XkChx39eQABACYAAAFAAsYACgAAMxEjNTMyNjY1MxG+mD0rNBdnAedjFjcv/ToAAQA7AAACSALWACAAADM0NjY3PgI1NCYmIyIGByc2NjMyFhYVFAYGBwYGByEVOzByYTA6GhozJj1HCIYKj3lOcDslU0ZYWAMBcVaBazMaKCseHi0aRUAIb381YD82TkElL1chcQAAAQAu//ACTwLWACwAAAUiJic3FhYzMjY2NTQmIyM1MzI2NTQmIyIGByc2NjMyFhYVFAYHNRYWFRQGBgE8f4oFhQZJOidAJk5BPj4zRTk8OzwGhQuFclBwO1ROV2JEfBB1YwY5NBcwJjo4ZyszLjIwJwdYaTBYPUBSDhEMY0xEYDMAAAEAUAAAAiMCxgAGAAAzETMRJyEVUIJHAZgCxv1iSXEAAQBQAAADNgLGAAwAADMRMxMTMxEjEQMjAxFQr8TEr4KzfLMCxv3aAib9OgHq/hcB6f4WAAIAUAAAAmwCxgALABQAADMRITIWFRQGBiMjEREzMjY1NCYjI1ABE32MQHZTkYtCR0dCiwLGeGpHZzb/AAFxOjk4OQAAAgAn//QCNQIiACUAMQAAFyImNTQ2Nzc0JiMiBgcnNjYzMhYVFRQWMzMVBgYjIiYmNRcOAicyNjY1NQcGBhUUFuFUZlZYsTQzLjUKghB8Y3J1Dw8RBhsOITQcCwg1UBgrPiKKKyUpDE1FRU4RIzk5KygGVVtza8IVEF0CAhU1LggjNx5dIjwpHhwJIxwfIgAAAQAn//QCJwIiAB0AAAUiJiY1NDY2MzIWFhcHJiYjIgYVFBYzMjY3Fw4CAS5QdkFBdlBEakMIhAg/Lj5ERD4vPweECEJqDEV+VFR9RjBZQAczNV1SU1w2OQZAXjMAAAIAJ//0AicCxgASACAAAAUiJiY1NDY2MzIWFzUzESMnBgYnMjY2NTQmJiMiBhUUFgEERGM2NmRDOFUWgHoDFlgRKDcdHTcoOkVFDER+VVV+RC4q/P06TyswaChPODlOKF1SUF8AAAIAJ//0AicCIgAXAB4AAAUiJiY1NDY2MzIWFhUVIRYWMzI2NxcGBgMzJiYjIgYBLVB2QEB1TkxzPv6FBEU5KzkLgxaB3fcEQjMzQwxFflRUfUZEgFodRkcnIwhOWgFJQT9CAAABAEYAAAITAsYAFgAAMxEzESM+AjMyFhYVESMRNCYjIgYVEUaAEAgwRio7USmALC80PgLG/tYuOx0zXDz+qQE4QUFEQf7LAP//AEQAAADJAs8AJgAXAAAABgAYHQAAAQBGAAADNgIiACkAADMRMxcnPgIzMhYXIz4CMzIWFhURIxE0JiMiBgYVESMRNCYjIgYGFRFGdAQMCS1BJ0RUCxEJLEMqN1ArgC0uHywXdygxHysZAhaDBis9IU1DLz8iL1pC/qkBNkJCID0r/s4BMkJGID0r/s4AAQBGAAACEwIiABcAADMRMxcnPgIzMhYWFREjETQmJiMiBhURRnQFDwgySCs7USqAEikiMz0CFpYGOEQgNFs8/qkBLi0+IUhE/tIAAAIAJ//0AjQCIgAPABsAAAUiJiY1NDY2MzIWFhUUBgYnMjY1NCYjIgYVFBYBLk93QUF3T092QUF2Tz5DQz4+REQMRX5UVX1FRX1VVH5FaFxTUl1dUlNcAAACAEb/agJGAiIAFQAjAAAXETMXJzY2MzIWFhUUBgYjIiYmJzcRNzI2NTQmIyIGBhUUFhZGewMNFFs9TGUyM2VMKEUxCgx+OkNDOic4Hx45lgKscgY7PUx+TU1+TBw0Iwr++fJdUlJdJ046Ok4nAAEARgAAAXICFgAPAAAzETMXJzY2MzMVIyIGBhURRngFCwxDOjEyKTYbAhaUAk1FbhgzKf7MAAEAJ//0AgICIgAsAAAFIiYmJzcWFjMyNjU0JiYnLgI1NDYzMhYWFwcuAiMiBhUUFhYXHgIVFAYBH1FrOASDBzY5LS8RMS9RXCVzb01jMwSCARYsJC0vEy4oUmApewwuUjQGKi4dHxIYEgkOKT4uS10xUTIGGSgXJB4VHBEHDCo/LE1TAAIALQAAAY4CkwALAA8AACEiJjURMxEUFjMzFQE1IRUBHFBLgCAiS/6fAWFKTwH6/hIlHWMBs2NjAAABAEb/9AIOAhYAFAAAFyImNREzERQWMzI2NREzESMnFwYG9lFfgC0uNDmAdQMQDFoMa18BWP7IQz9FQgEz/eqTBUxOAAEAFQAAAjMCFgAGAAAzAzMTEzMD2MOHiIiHwwIW/msBlf3qAAEARgAAAMYCFgADAAAzETMRRoACFv3qAAEAJwJdAKwCzwADAAATNTMVJ4UCXXJyAAEAAAABzM1dQ5buXw889QADA+gAAAAA5almUwAAAADl9BCn/zj/BwkiBC4AAAAGAAIAAAAAAAAAAQAAA+3+2QAACWD/OP0sCSID6AAAAAAAAAAAAAAAAAAAABkCWAAoAOwAAAGrACYCggA7An0ALgJKAFADhgBQApgAUAJEACcCRAAnAm0AJwJPACcCWQBGAQ0ARAN8AEYCWQBGAlsAJwJtAEYBmQBGAikAJwGrAC0CVQBGAkgAFQENAEYAAAAnAAAAAQAAALAAAQAbAGAABABCAAUAB//aAAgACf/4AAgAEv/+AAgAFP/SAAkADf/2AAkAFP/kAAoACP/2AAoAC//2AAoADf/wAAsACf/2AAsACv/2AAsAD//2AAwACP/0AA0ACv/2AA0AFv/2AA4AEP/zAA8AE//zABAAFv/kABEACv/2ABIAC//YABMAC//2ABMADP/2ABMAFP/kABQACP/4ABQAC//yABYAC//kABYADf/2AAAAJgAmADoAbQCuAL4A2AD6AUIBcQGkAdYB+gIFAkECZwKTAsoC5QMnA0QDZgN4A4QDkAABAAAAGQB4ABAAXgAFAAEAAAAAAAAAAAAAAAAABAABAAAAAQASAAMAAQQJAAEACgAAAEcAZQBpAHMAdAADAAAAAAAA/5wAMgAAAAAAAAAAAAAAAAAAAAAAAAAAuAH/hbAEjQA=) format('truetype');font-weight:600;font-style:normal}
+.a{animation-duration:8.5s;animation-iteration-count:infinite;animation-fill-mode:both;animation-timing-function:cubic-bezier(.23,1,.32,1);animation-delay:var(--t0,0s)}
+.fb{transform-box:fill-box;transform-origin:center}
+@keyframes k1{0%,87.059%,100%{opacity:0}4.706%,82.353%{opacity:1}}
+.m1{animation-name:k1}
+@keyframes k2{0%,1.176%{scale:0.2}8.235%,100%{scale:1}}
+@keyframes k3{0%,87.059%,100%{opacity:0}2.941%,84.118%{opacity:1}}
+.m2{animation-name:k2,k3}
+@keyframes k4{0%,6.471%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}11.176%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m3{animation-name:k4}
+@keyframes k5{0%,7.059%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}11.765%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m4{animation-name:k5}
+@keyframes k6{0%,7.647%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}12.353%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m5{animation-name:k6}
+@keyframes k7{0%,8.235%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}12.941%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m6{animation-name:k7}
+@keyframes k8{0%,8.824%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}13.529%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m7{animation-name:k8}
+@keyframes k9{0%,9.412%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}14.118%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m8{animation-name:k9}
+@keyframes k10{0%,10%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}14.706%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m9{animation-name:k10}
+@keyframes k11{0%,10.588%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}15.294%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m10{animation-name:k11}
+@keyframes k12{0%,11.176%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}15.882%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m11{animation-name:k12}
+@keyframes k13{0%,11.765%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}16.471%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m12{animation-name:k13}
+@keyframes k14{0%,12.353%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}17.059%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m13{animation-name:k14}
+@keyframes k15{0%,12.941%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}17.647%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m14{animation-name:k15}
+@keyframes k16{0%,13.529%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}18.235%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m15{animation-name:k16}
+@keyframes k17{0%,14.118%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}18.824%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m16{animation-name:k17}
+@keyframes k18{0%,14.706%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}19.412%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m17{animation-name:k18}
+@keyframes k19{0%,15.294%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}20%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m18{animation-name:k19}
+@keyframes k20{0%,15.882%,92.941%,100%{stroke-dashoffset:1;visibility:hidden}20.588%,88.235%{stroke-dashoffset:0;visibility:visible}}
+.m19{animation-name:k20}
+@keyframes k21{0%,56.471%,97.647%,100%{translate:128px 152px}64.706%,88.235%{translate:137px 148px}}
+.m20{animation-name:k21;animation-timing-function:cubic-bezier(.77,0,.175,1)}
+@keyframes k22{0%,16.471%,92.941%,100%{stroke-dashoffset:1}22.353%,88.235%{stroke-dashoffset:0}}
+.m21{animation-name:k22}
+@keyframes k23{0%,17.647%,92.941%,100%{stroke-dashoffset:1}23.529%,88.235%{stroke-dashoffset:0}}
+.m22{animation-name:k23}
+@keyframes k24{0%,92.941%,100%{scale:0}15.294%{scale:0;animation-timing-function:cubic-bezier(.34,1.56,.64,1)}18.824%,88.235%{scale:1}}
+.m23{animation-name:k24}
+@keyframes k25{0%,92.941%,100%{scale:0}16.471%{scale:0;animation-timing-function:cubic-bezier(.34,1.56,.64,1)}20%,88.235%{scale:1}}
+.m24{animation-name:k25}
+@keyframes k26{0%,92.941%,100%{scale:0}17.647%{scale:0;animation-timing-function:cubic-bezier(.34,1.56,.64,1)}21.176%,88.235%{scale:1}}
+.m25{animation-name:k26}
+@keyframes k27{0%,92.941%,100%{scale:0}18.824%{scale:0;animation-timing-function:cubic-bezier(.34,1.56,.64,1)}22.353%,88.235%{scale:1}}
+.m26{animation-name:k27}
+@keyframes k28{0%,92.941%,100%{scale:0}20%{scale:0;animation-timing-function:cubic-bezier(.34,1.56,.64,1)}23.529%,88.235%{scale:1}}
+.m27{animation-name:k28}
+@keyframes k29{0%,92.941%,100%{scale:0}21.176%{scale:0;animation-timing-function:cubic-bezier(.34,1.56,.64,1)}24.706%,88.235%{scale:1}}
+.m28{animation-name:k29}
+@keyframes k30{0%,92.941%,100%{scale:0}22.353%{scale:0;animation-timing-function:cubic-bezier(.34,1.56,.64,1)}25.882%,88.235%{scale:1}}
+.m29{animation-name:k30}
+@keyframes k31{0%,76.471%{scale:1}84.706%,100%{scale:2.6}}
+@keyframes k32{0%,76.471%,84.706%,100%{opacity:0}77.647%{opacity:0.9}}
+.m30{animation-name:k31,k32}
+@keyframes k33{0%,95.294%,100%{scale:0}65.882%{scale:0;animation-timing-function:cubic-bezier(.34,1.56,.64,1)}70.588%,89.412%{scale:1}}
+@keyframes k34{0%,65.882%{translate:137px 148px}76.471%,100%{translate:164px 165px}}
+.m31{animation-name:k33,k34}
+@keyframes k35{0%,31.176%{stroke-dashoffset:1;visibility:hidden}37.059%,100%{stroke-dashoffset:0;visibility:visible}}
+.m32{animation-name:k35,k3}
+@keyframes k36{0%,37.059%,87.059%,100%{opacity:0}38.471%,83.529%{opacity:1}}
+.m33{animation-name:k36}
+@keyframes k37{0%,35.294%,51.765%,100%{opacity:0}38.824%,48.235%{opacity:1}}
+.m34{animation-name:k37}
+@keyframes k38{0%,35.294%,41.176%,100%{opacity:0}37.059%,39.412%{opacity:1}}
+.m35{animation-name:k38}
+@keyframes k39{0%,38.588%,44.471%,100%{opacity:0}40.353%,42.706%{opacity:1}}
+.m36{animation-name:k39}
+@keyframes k40{0%,41.882%,47.765%,100%{opacity:0}43.647%,46%{opacity:1}}
+.m37{animation-name:k40}
+@keyframes k41{0%,47.059%{stroke-dashoffset:1;visibility:hidden}52.941%,100%{stroke-dashoffset:0;visibility:visible}}
+.m38{animation-name:k41,k3}
+@keyframes k42{0%,52.941%,87.059%,100%{opacity:0}54.353%,83.529%{opacity:1}}
+.m39{animation-name:k42}
+@keyframes k43{0%,56.471%,69.412%,100%{opacity:0}59.412%,66.471%{opacity:1}}
+.m40{animation-name:k43}
+@keyframes k44{0%,65.882%,78.824%,100%{opacity:0}68.824%,75.882%{opacity:1}}
+.m41{animation-name:k44}
+@keyframes k45{0%,76.471%,89.412%,100%{opacity:0}79.412%,86.471%{opacity:1}}
+.m42{animation-name:k45}
+@keyframes k46{0%,30.588%,100%{opacity:0}3.529%,27.059%{opacity:1}}
+.m43{animation-name:k46}
+@keyframes k47{0%,30.588%,54.118%,100%{opacity:0}34.118%,50.588%{opacity:1}}
+.m44{animation-name:k47}
+@keyframes k48{0%,54.118%,87.059%,100%{opacity:0}57.647%,83.529%{opacity:1}}
+.m45{animation-name:k48}
+@media (prefers-reduced-motion:reduce){.a{animation-delay:-7.39s!important;animation-play-state:paused!important}}
+]]></style>
+  <rect width="720" height="336" fill="var(--background)"/>
+  <circle cx="152" cy="146" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:152px 146px;scale:150 118"/>
+  <circle cx="152" cy="146" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:152px 146px;scale:127.5 100.3"/>
+  <circle cx="152" cy="146" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:152px 146px;scale:105 82.6"/>
+  <circle cx="152" cy="146" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:152px 146px;scale:82.5 64.9"/>
+  <circle cx="152" cy="146" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:152px 146px;scale:60 47.2"/>
+  <circle cx="152" cy="146" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:152px 146px;scale:37.5 29.5"/>
+  <circle cx="198" cy="172" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:198px 172px;scale:95 80"/>
+  <circle cx="198" cy="172" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:198px 172px;scale:80.75 68"/>
+  <circle cx="198" cy="172" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:198px 172px;scale:66.5 56"/>
+  <circle cx="198" cy="172" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:198px 172px;scale:52.25 44"/>
+  <circle cx="198" cy="172" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:198px 172px;scale:38 32"/>
+  <circle cx="198" cy="172" r="1" fill="var(--tissue-94_5-c00000000)" style="transform-origin:198px 172px;scale:23.75 20"/>
+  <circle cx="126" cy="54" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="86" cy="76" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="112" cy="79" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="141" cy="77" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="171" cy="75" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="69" cy="101" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="99" cy="103" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="127" cy="100" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="159" cy="103" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="54" cy="125" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="85" cy="128" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="112" cy="127" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="144" cy="129" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="171" cy="127" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="40" cy="154" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="69" cy="151" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="101" cy="153" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="156" cy="154" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="57" cy="176" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="85" cy="178" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="113" cy="176" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="143" cy="176" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="170" cy="176" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="70" cy="204" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="97" cy="203" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="128" cy="204" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="159" cy="200" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="87" cy="229" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="114" cy="227" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="142" cy="225" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="169" cy="225" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="128" cy="250" r="8" fill="var(--cell-50-c00000000)"/>
+  <circle cx="99" cy="103" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="127" cy="100" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="159" cy="103" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="85" cy="128" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="112" cy="127" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="144" cy="129" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="171" cy="127" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="69" cy="151" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="101" cy="153" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="156" cy="154" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="85" cy="178" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="113" cy="176" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="143" cy="176" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="170" cy="176" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="97" cy="203" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="128" cy="204" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="159" cy="200" r="8" fill="var(--cell)" class="a m1"/>
+  <circle cx="128" cy="152" r="64" fill="none" stroke="var(--focus-30_000000000000004-c00000000)" stroke-width="1.4" stroke-dasharray="4 4" class="a m2 fb"/>
+  <line x1="128" y1="152" x2="99" y2="103" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m3"/>
+  <line x1="128" y1="152" x2="127" y2="100" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m4"/>
+  <line x1="128" y1="152" x2="159" y2="103" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m5"/>
+  <line x1="128" y1="152" x2="85" y2="128" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m6"/>
+  <line x1="128" y1="152" x2="112" y2="127" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m7"/>
+  <line x1="128" y1="152" x2="144" y2="129" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m8"/>
+  <line x1="128" y1="152" x2="171" y2="127" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m9"/>
+  <line x1="128" y1="152" x2="69" y2="151" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m10"/>
+  <line x1="128" y1="152" x2="101" y2="153" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m11"/>
+  <line x1="128" y1="152" x2="156" y2="154" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m12"/>
+  <line x1="128" y1="152" x2="85" y2="178" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m13"/>
+  <line x1="128" y1="152" x2="113" y2="176" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m14"/>
+  <line x1="128" y1="152" x2="143" y2="176" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m15"/>
+  <line x1="128" y1="152" x2="170" y2="176" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m16"/>
+  <line x1="128" y1="152" x2="97" y2="203" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m17"/>
+  <line x1="128" y1="152" x2="128" y2="204" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m18"/>
+  <line x1="128" y1="152" x2="159" y2="200" fill="none" stroke="var(--focus-44_99999999999999-c00000000)" stroke-width="1.2" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m19"/>
+  <circle r="9.5" fill="var(--focus)" class="a m20"/>
+  <line x1="103" y1="152" x2="153" y2="152" fill="none" stroke="var(--text-55_00000000000001-c00000000)" pathLength="1" stroke-dasharray="1 2" class="a m21"/>
+  <line x1="128" y1="127" x2="128" y2="177" fill="none" stroke="var(--text-55_00000000000001-c00000000)" pathLength="1" stroke-dasharray="1 2" class="a m21"/>
+  <line x1="113" y1="163" x2="143" y2="141" fill="none" stroke="var(--text-55_00000000000001-c00000000)" pathLength="1" stroke-dasharray="1 2" class="a m22"/>
+  <circle cx="128" cy="152" r="4" fill="var(--tissue-3_003109956183092-c00000000)" stroke="var(--text)" stroke-width="1.2" class="a m23 fb"/>
+  <circle cx="153" cy="152" r="4" fill="var(--tissue-0_09607760469514393-c00000000)" stroke="var(--text)" stroke-width="1.2" class="a m24 fb"/>
+  <circle cx="103" cy="152" r="4" fill="var(--tissue-12_643187758120721-c00000000)" stroke="var(--text)" stroke-width="1.2" class="a m25 fb"/>
+  <circle cx="128" cy="127" r="4" fill="var(--tissue-7_857526616707511-c00000000)" stroke="var(--text)" stroke-width="1.2" class="a m26 fb"/>
+  <circle cx="128" cy="177" r="4" fill="var(--tissue-9_619501084331429-c00000000)" stroke="var(--text)" stroke-width="1.2" class="a m27 fb"/>
+  <circle cx="113" cy="163" r="4" fill="var(--tissue-9_573075321327806-c00000000)" stroke="var(--text)" stroke-width="1.2" class="a m28 fb"/>
+  <circle cx="143" cy="141" r="4" fill="var(--tissue-1_1057736445335364-c00000000)" stroke="var(--text)" stroke-width="1.2" class="a m29 fb"/>
+  <circle cx="137" cy="148" r="9.5" fill="none" stroke="var(--focus)" stroke-width="1.6" class="a m30 fb"/>
+  <circle r="8" fill="var(--focus-25-background)" class="a m31 fb"/>
+  <text x="238.278" y="124.727" font-size="10.5" fill="var(--muted)">neighbours</text>
+  <text x="230.224" y="197.728" font-size="10.5" fill="var(--muted)">tissue map x 7</text>
+  <line x1="200" y1="130" x2="324" y2="130" fill="none" stroke="var(--focus)" stroke-width="1.8" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m32"/>
+  <polygon points="330 130 323 126 323 134" fill="var(--focus)" class="a m33"/>
+  <line x1="200" y1="174" x2="324" y2="174" fill="none" stroke="var(--focus)" stroke-width="1.8" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m32"/>
+  <polygon points="330 174 323 170 323 178" fill="var(--focus)" class="a m33"/>
+  <rect x="332" y="104" width="122" height="112" rx="12" fill="var(--surface)" stroke="var(--line)" stroke-width="1.2"/>
+  <rect x="332" y="104" width="122" height="112" rx="12" fill="var(--focus-92-c00000000)" stroke="var(--focus)" stroke-width="1.8" class="a m34"/>
+  <line x1="362" y1="123" x2="393" y2="117.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="123" x2="393" y2="128.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="123" x2="393" y2="139.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="123" x2="393" y2="150.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="134" x2="393" y2="117.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="134" x2="393" y2="128.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="134" x2="393" y2="139.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="134" x2="393" y2="150.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="145" x2="393" y2="117.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="145" x2="393" y2="128.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="145" x2="393" y2="139.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="362" y1="145" x2="393" y2="150.5" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="117.5" x2="424" y2="123" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="117.5" x2="424" y2="134" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="117.5" x2="424" y2="145" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="128.5" x2="424" y2="123" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="128.5" x2="424" y2="134" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="128.5" x2="424" y2="145" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="139.5" x2="424" y2="123" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="139.5" x2="424" y2="134" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="139.5" x2="424" y2="145" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="150.5" x2="424" y2="123" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="150.5" x2="424" y2="134" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <line x1="393" y1="150.5" x2="424" y2="145" fill="none" stroke="var(--line)" stroke-width="0.8" opacity="0.35"/>
+  <circle cx="362" cy="123" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="362" cy="134" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="362" cy="145" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="393" cy="117.5" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="393" cy="128.5" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="393" cy="139.5" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="393" cy="150.5" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="424" cy="123" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="424" cy="134" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="424" cy="145" r="3.2" fill="var(--muted)" opacity="0.7"/>
+  <circle cx="362" cy="123" r="3.2" fill="var(--focus)" class="a m35"/>
+  <circle cx="362" cy="134" r="3.2" fill="var(--focus)" class="a m35"/>
+  <circle cx="362" cy="145" r="3.2" fill="var(--focus)" class="a m35"/>
+  <circle cx="393" cy="117.5" r="3.2" fill="var(--focus)" class="a m36"/>
+  <circle cx="393" cy="128.5" r="3.2" fill="var(--focus)" class="a m36"/>
+  <circle cx="393" cy="139.5" r="3.2" fill="var(--focus)" class="a m36"/>
+  <circle cx="393" cy="150.5" r="3.2" fill="var(--focus)" class="a m36"/>
+  <circle cx="424" cy="123" r="3.2" fill="var(--focus)" class="a m37"/>
+  <circle cx="424" cy="134" r="3.2" fill="var(--focus)" class="a m37"/>
+  <circle cx="424" cy="145" r="3.2" fill="var(--focus)" class="a m37"/>
+  <text x="356.399" y="178.615" font-weight="600" font-size="13" fill="var(--text)">shared MLP</text>
+  <text x="354.035" y="193.728" font-size="10.5" fill="var(--muted)">same weights in</text>
+  <text x="370.142" y="206.728" font-size="10.5" fill="var(--muted)">every cell</text>
+  <line x1="460" y1="160" x2="515" y2="89" fill="none" stroke="var(--focus)" stroke-width="1.8" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m38"/>
+  <polygon points="521 89 514 85 514 93" fill="var(--focus)" class="a m39"/>
+  <line x1="460" y1="160" x2="515" y2="177" fill="none" stroke="var(--focus)" stroke-width="1.8" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m38"/>
+  <polygon points="521 177 514 173 514 181" fill="var(--focus)" class="a m39"/>
+  <line x1="460" y1="160" x2="515" y2="265" fill="none" stroke="var(--focus)" stroke-width="1.8" stroke-linecap="round" pathLength="1" stroke-dasharray="1 2" class="a m38"/>
+  <polygon points="521 265 514 261 514 269" fill="var(--focus)" class="a m39"/>
+  <rect x="524" y="64" width="176" height="50" rx="10" fill="var(--surface)" stroke="var(--line)"/>
+  <rect x="524" y="64" width="176" height="50" rx="10" fill="var(--focus-90-c00000000)" stroke="var(--focus)" stroke-width="1.6" class="a m40"/>
+  <g transform="translate(550 89)" fill="none" stroke="var(--text)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="-9" y1="0" x2="8" y2="0"/>
+    <polyline points="2 -5 8 0 2 5"/>
+  </g>
+  <text x="574" y="86" font-weight="600" font-size="13" fill="var(--text)">move</text>
+  <text x="574" y="102" font-size="10.5" fill="var(--muted)">step toward tissue</text>
+  <rect x="524" y="152" width="176" height="50" rx="10" fill="var(--surface)" stroke="var(--line)"/>
+  <rect x="524" y="152" width="176" height="50" rx="10" fill="var(--focus-90-c00000000)" stroke="var(--focus)" stroke-width="1.6" class="a m41"/>
+  <g transform="translate(550 177)">
+    <circle cx="-4" r="6" fill="none" stroke="var(--text)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="8" cy="-1" r="3.2" fill="var(--text)"/>
+  </g>
+  <text x="574" y="174" font-weight="600" font-size="13" fill="var(--text)">divide</text>
+  <text x="574" y="190" font-size="10.5" fill="var(--muted)">bud a daughter</text>
+  <rect x="524" y="240" width="176" height="50" rx="10" fill="var(--surface)" stroke="var(--line)"/>
+  <rect x="524" y="240" width="176" height="50" rx="10" fill="var(--focus-90-c00000000)" stroke="var(--focus)" stroke-width="1.6" class="a m42"/>
+  <g transform="translate(550 265)" fill="var(--text)">
+    <rect x="-9" y="-2" width="3.5" height="7" rx="1"/>
+    <rect x="-3" y="-8" width="3.5" height="13" rx="1"/>
+    <rect x="3" y="-5" width="3.5" height="10" rx="1"/>
+    <rect x="9" width="3.5" height="5" rx="1"/>
+  </g>
+  <text x="574" y="262" font-weight="600" font-size="13" fill="var(--text)">update state</text>
+  <text x="574" y="278" font-size="10.5" fill="var(--muted)">what to remember</text>
+  <text x="105.53" y="322.26" font-weight="600" font-size="12" xml:space="preserve" fill="var(--muted)">1  sense</text>
+  <text x="105.53" y="322.26" font-weight="600" font-size="12" xml:space="preserve" fill="var(--focus)" class="a m43">1  sense</text>
+  <text x="366.978" y="322.26" font-weight="600" font-size="12" xml:space="preserve" fill="var(--muted)">2  decide</text>
+  <text x="366.978" y="322.26" font-weight="600" font-size="12" xml:space="preserve" fill="var(--focus)" class="a m44">2  decide</text>
+  <text x="596.04" y="322.26" font-weight="600" font-size="12" xml:space="preserve" fill="var(--muted)">3  act</text>
+  <text x="596.04" y="322.26" font-weight="600" font-size="12" xml:space="preserve" fill="var(--focus)" class="a m45">3  act</text>
+</svg>
